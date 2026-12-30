@@ -19,7 +19,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | 記録の閲覧 | `GET /log/<PROBE_KEY>`（直近 200 件の呼び出し） |
 | 状態 | SQLite の Durable Object 1 個。呼び出しの記録と使用済み nonce だけを置く。記録は 30 日または 2000 件を超えた分から、書き込むたびに消す |
 | 認証 | URL のパスに入る合言葉 `PROBE_KEY`（Worker のシークレット）。OAuth はない |
-| 制限 | 正しいキーでも 1 分に 60 回まで。Origin 付きの要求は `ALLOWED_ORIGINS` にある Origin だけ通し、ほかは 403。対応していない `MCP-Protocol-Version` は 400。本文は 64 KiB まで |
+| 制限 | MCP の呼び出しは、正しいキーでも 1 分に 60 回まで（`/log` の閲覧は数えない）。Origin 付きの要求は `ALLOWED_ORIGINS` にある Origin だけ通し、ほかは 403。対応していない `MCP-Protocol-Version` は 400。本文は 64 KiB まで |
 
 ツールは 2 つだけで、外部への送信やファイル操作などの副作用はない。
 
@@ -77,8 +77,8 @@ Workers Free で動く想定（SQLite の Durable Object は Free で使える�
 
 ### 停止と片付け
 
-- **一時停止:** Worker の変数 `PROBE_DISABLED` を `1` にすると、正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。
-- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `agent-relay-probe` の resource ブロックを消して Apply し、Worker と Durable Object のデータを消す。`wrangler delete` で先に消すと、Terraform の State と食い違う。
+- **一時停止:** 画面で Worker の変数 `PROBE_DISABLED` を `1` にすると、正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。`wrangler.toml` の `keep_vars = true` により、後のデプロイでもこの変数は消えない。
+- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `agent-relay-probe` の resource ブロックを消して Apply し、Worker と Durable Object のデータを消す。`wrangler delete` で先に消すと、Terraform の State と食い違う。Durable Object を持つ Worker を Terraform の削除だけで消せるかは確かめていない。断られたら、Durable Object を消す migration（`deleted_classes`）を先にデプロイする。
 
 ## 開発
 

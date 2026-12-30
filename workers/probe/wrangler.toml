@@ -3,6 +3,8 @@ main = "src/index.js"
 compatibility_date = "2026-12-01"
 # 確認用なので workers.dev で公開する。独自ドメインと WAF は中継 Worker 本体で検討する。
 workers_dev = true
+# 画面で設定した変数 (PROBE_DISABLED など) を、デプロイのたびに消さない。
+keep_vars = true
 # バージョンごとのプレビュー URL は作らない (DO を使う Worker では作られないが、明示しておく)。
 preview_urls = false
 

@@ -177,6 +177,7 @@ export class ProbeDO {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, tool TEXT NOT NULL, label TEXT, ok INTEGER NOT NULL, code TEXT, nonce_issued_at INTEGER, note TEXT, user_agent TEXT)",
     );
+    this.sql.exec("CREATE INDEX IF NOT EXISTS calls_at ON calls (at)");
   }
 
   now() {
@@ -195,10 +196,8 @@ export class ProbeDO {
 
   prune(now) {
     this.sql.exec("DELETE FROM calls WHERE at < ?", now - LIMITS.retentionMs);
-    this.sql.exec(
-      "DELETE FROM calls WHERE id NOT IN (SELECT id FROM calls ORDER BY id DESC LIMIT ?)",
-      LIMITS.maxRows,
-    );
+    // id は増える一方なので、最新の id から数えて件数の上限を超えた分を消す (表全体を数えない)。
+    this.sql.exec("DELETE FROM calls WHERE id <= (SELECT MAX(id) FROM calls) - ?", LIMITS.maxRows);
     // 期限切れの nonce は検証で先に弾くので、使用済みの記録も要らない。
     this.sql.exec("DELETE FROM used_nonces WHERE expires_at < ?", now);
   }
@@ -209,14 +208,17 @@ export class ProbeDO {
     if (n >= LIMITS.maxCallsPerMinute) throw new ProbeError("rate_limited", "too many calls; try again in a minute");
   }
 
+  // 暗号処理の await を先に済ませ、上限の確認から記録までは await を挟まずに行う
+  // (await の間に別の要求が割り込んで上限を超えないように)。
   async read({ label, user_agent }) {
+    const validLabel = typeof label === "string" && LABEL_RE.test(label);
     const now = this.now();
-    this.checkRate(now);
-    if (typeof label !== "string" || !LABEL_RE.test(label)) {
+    const nonce = validLabel ? await makeNonce(this.env.PROBE_KEY, label, now) : null;
+    this.checkRate(this.now());
+    if (!validLabel) {
       this.record({ at: now, tool: "probe_read", ok: false, code: "invalid_label", user_agent });
       throw new ProbeError("invalid_label", "label must match [A-Za-z0-9._-]{1,64}");
     }
-    const nonce = await makeNonce(this.env.PROBE_KEY, label, now);
     this.record({ at: now, tool: "probe_read", label, ok: true, user_agent });
     return {
       server_time: new Date(now).toISOString(),
@@ -226,6 +228,10 @@ export class ProbeDO {
   }
 
   async write({ nonce, label, note, user_agent }) {
+    const verified =
+      typeof label === "string" && LABEL_RE.test(label) && typeof nonce === "string" && NONCE_RE.test(nonce)
+        ? await verifyNonce(this.env.PROBE_KEY, label, nonce)
+        : null;
     const now = this.now();
     this.checkRate(now);
     const fail = (code, message, extra = {}) => {
@@ -237,7 +243,7 @@ export class ProbeDO {
     if (note !== undefined && note !== null && typeof note !== "string") fail("invalid_note", "note must be a string");
     if (typeof note === "string" && note.length > LIMITS.maxNoteChars) fail("note_too_long", `note must be at most ${LIMITS.maxNoteChars} characters`);
 
-    const issuedAt = await verifyNonce(this.env.PROBE_KEY, label, nonce);
+    const issuedAt = verified;
     if (issuedAt === null || issuedAt > now + MAX_CLOCK_SKEW_MS) {
       fail("nonce_rejected", "nonce was not issued by probe_read for this label");
     }
