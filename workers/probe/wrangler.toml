@@ -1,0 +1,39 @@
+name = "agent-relay-probe"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# 確認用なので workers.dev で公開する。独自ドメインと WAF は中継 Worker 本体で検討する。
+workers_dev = true
+# 画面で設定した変数 (PROBE_DISABLED など) を、デプロイのたびに消さない。
+keep_vars = true
+# バージョンごとのプレビュー URL は作らない (DO を使う Worker では作られないが、明示しておく)。
+preview_urls = false
+
+# Origin ヘッダー付きの要求で許可する Origin (カンマ区切り)。サーバー間の呼び出しは Origin を
+# 付けないので通る。断った要求は /log に origin_rejected として Origin ごと残るので、
+# 正規のクライアントが断られていたら、ここに足す。
+[vars]
+ALLOWED_ORIGINS = "https://claude.ai"
+
+# 呼び出しの記録と使用済み nonce だけを置く SQLite の Durable Object (Free プランで使える種類)。
+[[durable_objects.bindings]]
+name = "PROBE"
+class_name = "ProbeDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProbeDO"]
+
+# パスに PROBE_KEY が入るため、URL を含む呼び出しのログやトレースを残さない。
+# 記録は /log/<PROBE_KEY> で読む。
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+
+[observability.traces]
+enabled = false
+
+# PROBE_KEY は URL のパスに入る合言葉。値は Cloudflare の画面か `wrangler secret put` で設定し、
+# ここには書かない。Terraform で作った空の Worker にはシークレットを先に入れられない場合があるので、
+# [secrets] required は使わない。未設定のうちは、すべての要求を 503 で断る (fail closed)。
