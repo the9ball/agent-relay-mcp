@@ -300,10 +300,22 @@ test("disallowed Origin gets 403 and unsupported MCP-Protocol-Version gets 400, 
   const closed = setup({ env: { ALLOWED_ORIGINS: undefined } }).env;
   assert.equal((await rpc(closed, "ping", undefined, { headers: { origin: "https://claude.ai" } })).status, 403);
 
+  // GET や DELETE でも、メソッドを断る前にヘッダーを検査する
+  for (const method of ["GET", "DELETE"]) {
+    const bad = (headers) => worker.fetch(new Request(`https://probe.example/mcp/${KEY}`, { method, headers }), env);
+    assert.equal((await bad({ origin: "https://unrelated.example" })).status, 403);
+    assert.equal((await bad({ "mcp-protocol-version": "1999-01-01" })).status, 400);
+    assert.equal((await bad({})).status, 405);
+  }
+
   const calls = (await getLog(env)).body.calls;
   assert.deepEqual(
     calls.map((c) => [c.tool, c.code, c.note]),
     [
+      ["transport", "protocol_version_rejected", "1999-01-01"],
+      ["transport", "origin_rejected", "https://unrelated.example"],
+      ["transport", "protocol_version_rejected", "1999-01-01"],
+      ["transport", "origin_rejected", "https://unrelated.example"],
       ["transport", "protocol_version_rejected", "1999-01-01"],
       ["transport", "origin_rejected", "https://unrelated.example"],
     ],

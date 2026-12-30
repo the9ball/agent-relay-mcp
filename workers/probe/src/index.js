@@ -435,10 +435,9 @@ export default {
       return json(out.result);
     }
 
-    if (req.method !== "POST") return json({ error: "method not allowed" }, 405, { allow: "POST" });
-
     // MCP の Streamable HTTP の規定: Origin が付いていて許可外なら 403、
     // 対応していない MCP-Protocol-Version なら 400。Origin のないサーバー間の呼び出しは通す。
+    // GET や DELETE を含め、メソッドを断るより先に検査する。
     const userAgent = shortUserAgent(req);
     const origin = req.headers.get("origin");
     if (origin !== null && !allowedOrigins(env).includes(origin)) {
@@ -450,6 +449,8 @@ export default {
       await callDo(env, "reject", { code: "protocol_version_rejected", note: protocolVersion, user_agent: userAgent });
       return json(rpcError(null, -32600, "unsupported MCP-Protocol-Version"), 400);
     }
+
+    if (req.method !== "POST") return json({ error: "method not allowed" }, 405, { allow: "POST" });
 
     const text = await readLimitedText(req);
     if (text === null) return json(rpcError(null, -32600, "request too large"), 413);
