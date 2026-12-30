@@ -31,21 +31,22 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 ### デプロイ
 
-どちらの手順も、Cloudflare の操作は所有者が行う。
+Cloudflare の操作とシークレットの設定は、所有者が手作業で行う。Worker の入れ物は [the9ball/cloudflare-infra](https://github.com/the9ball/cloudflare-infra) の Terraform で作り、コード、Durable Object、workers.dev はこのリポジトリの wrangler で管理する。
 
-1. `PROBE_KEY` を作る（32 文字以上）。値はコード、Issue、PR に書かない。
+1. cloudflare-infra で `agent-relay-probe` の入れ物を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」）。
+2. `PROBE_KEY` を作る（32 文字以上）。値はコード、Issue、PR に書かない。
 
    ```sh
    openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
    ```
 
-2. 次のどちらかでデプロイする。
-   - **手元の wrangler:** `workers/probe` で `npx wrangler secret put PROBE_KEY` を実行してから `npx wrangler deploy`。`wrangler.toml` は `PROBE_KEY` を必須にしているため、シークレットがないとデプロイは失敗する。
-   - **Workers Builds:** Cloudflare の画面でこのリポジトリを接続し、ルートディレクトリを `workers/probe` にする。シークレットは画面で設定する。
+3. `PROBE_KEY` を設定し、デプロイする。`wrangler.toml` は `PROBE_KEY` を必須にしているため、シークレットがないとデプロイは失敗する。
+   - **手元の wrangler:** `workers/probe` で `npx wrangler secret put PROBE_KEY` を実行してから `npx wrangler deploy`。
+   - **Workers Builds:** シークレットを Cloudflare の画面で設定してから、このリポジトリを接続し、ルートディレクトリを `workers/probe` にする。
 
-3. `https://agent-relay-probe.<アカウントのサブドメイン>.workers.dev/log/<PROBE_KEY>` を開き、`{"calls":[]}` が返ることを確かめる。
+4. `https://agent-relay-probe.<アカウントのサブドメイン>.workers.dev/log/<PROBE_KEY>` を開き、`{"calls":[]}` が返ることを確かめる。
 
-Workers Free で動く想定（SQLite の Durable Object は Free で使える）。cloudflare-infra の Terraform への取り込みは、本体を作ると決めてから検討する。
+Workers Free で動く想定（SQLite の Durable Object は Free で使える）。確認が終わったら、cloudflare-infra で resource ブロックを消して Apply し、Worker ごと消す。
 
 ### 試験の手順
 
@@ -73,7 +74,7 @@ Workers Free で動く想定（SQLite の Durable Object は Free で使える�
 ### 停止と片付け
 
 - **一時停止:** Worker の変数 `PROBE_DISABLED` を `1` にすると、すべての要求を 503 で断る。
-- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、`npx wrangler delete` で Worker と Durable Object のデータを消す。
+- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `agent-relay-probe` の resource ブロックを消して Apply し、Worker と Durable Object のデータを消す。`wrangler delete` で先に消すと、Terraform の State と食い違う。
 
 ## 開発
 
