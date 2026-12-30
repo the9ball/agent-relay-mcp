@@ -29,6 +29,16 @@ ALLOWED_ORIGINS = "https://claude.ai"
 name = "PROBE"
 class_name = "ProbeDO"
 
+# 本番と同じく、Preview でも Workers Logs とトレースを残さない (URL のキーがログに残らないように)。
+[previews.observability]
+enabled = false
+
+[previews.observability.logs]
+enabled = false
+
+[previews.observability.traces]
+enabled = false
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ProbeDO"]
