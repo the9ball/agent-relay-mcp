@@ -19,6 +19,16 @@ ALLOWED_ORIGINS = "https://claude.ai"
 name = "PROBE"
 class_name = "ProbeDO"
 
+# main 以外のブランチへの push で Workers Builds が実行する `wrangler preview` 用の設定。
+# Preview は本番と別の、Preview ごとに分離された Durable Object を使う (本番の記録には触れない)。
+# PROBE_KEY は Preview に設定しないので、Preview の /mcp/ と /log/ は 503 を返す。
+[previews.vars]
+ALLOWED_ORIGINS = "https://claude.ai"
+
+[[previews.durable_objects.bindings]]
+name = "PROBE"
+class_name = "ProbeDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ProbeDO"]
