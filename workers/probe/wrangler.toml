@@ -1,0 +1,24 @@
+name = "agent-relay-probe"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# 確認用なので workers.dev で公開する。独自ドメインと WAF は中継 Worker 本体で検討する。
+workers_dev = true
+
+# ダミーの nonce と呼び出し記録だけを置く SQLite の Durable Object (Free プランで使える種類)。
+[[durable_objects.bindings]]
+name = "PROBE"
+class_name = "ProbeDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ProbeDO"]
+
+# パスに PROBE_KEY が入るため、URL を含む呼び出しのログやトレースを残さない。
+# 記録は /log/<PROBE_KEY> で読む。
+[observability]
+enabled = false
+
+# PROBE_KEY は URL のパスに入る合言葉。値は Cloudflare の画面か `wrangler secret put` で設定し、
+# ここには書かない。未設定ならデプロイは失敗する。
+[secrets]
+required = ["PROBE_KEY"]
