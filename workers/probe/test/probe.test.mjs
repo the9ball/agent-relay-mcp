@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import worker, { ProbeDO, TOOLS, LIMITS, keyMatches } from "../src/index.js";
+import worker, { ProbeDO, TOOLS, LIMITS, keyMatches, makeNonce, verifyNonce } from "../src/index.js";
 
 // Durable Object の SQL ストレージを node:sqlite で模したもの。
 function fakeStorage() {
@@ -31,28 +31,30 @@ const KEY = "k".repeat(40);
 
 function setup({ now = 1_800_000_000_000, env: extra = {} } = {}) {
   const ctx = { storage: fakeStorage() };
-  const doInstance = new ProbeDO(ctx, {});
   const clock = { now };
-  doInstance.now = () => clock.now;
+  let doInstance;
   const env = {
     PROBE_KEY: KEY,
+    ALLOWED_ORIGINS: "https://claude.ai",
     PROBE: {
       idFromName: (n) => n,
       get: () => ({ fetch: (url, init) => doInstance.fetch(new Request(url, init)) }),
     },
     ...extra,
   };
+  doInstance = new ProbeDO(ctx, env);
+  doInstance.now = () => clock.now;
   return { env, clock, doInstance };
 }
 
 let nextId = 1;
-async function rpc(env, method, params, { key = KEY, ua = "test-agent/1.0" } = {}) {
+async function rpc(env, method, params, { key = KEY, ua = "test-agent/1.0", headers = {} } = {}) {
   const body = { jsonrpc: "2.0", id: nextId++, method };
   if (params !== undefined) body.params = params;
   const res = await worker.fetch(
     new Request(`https://probe.example/mcp/${key}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "user-agent": ua },
+      headers: { "content-type": "application/json", "user-agent": ua, ...headers },
       body: JSON.stringify(body),
     }),
     env,
@@ -140,17 +142,22 @@ test("read then write records the round trip with label, latency and user agent"
   assert.ok(!JSON.stringify(log.body).includes(nonce));
 });
 
-test("write rejects reused, unknown, expired and label-mismatched nonces and records the failures", async () => {
+test("write rejects reused, forged, expired and label-mismatched nonces and records the failures", async () => {
   const { env, clock } = setup();
   const { nonce } = (await call(env, "probe_read", { label: "a" })).structuredContent;
-  assert.equal((await call(env, "probe_write", { nonce, label: "b" })).structuredContent.error.code, "label_mismatch");
+  assert.equal((await call(env, "probe_write", { nonce, label: "b" })).structuredContent.error.code, "nonce_rejected");
+  const forged = nonce.slice(0, -1) + (nonce.endsWith("A") ? "B" : "A");
+  assert.equal((await call(env, "probe_write", { nonce: forged, label: "a" })).structuredContent.error.code, "nonce_rejected");
   assert.equal((await call(env, "probe_write", { nonce, label: "a" })).isError, false);
   const again = await call(env, "probe_write", { nonce, label: "a" });
   assert.equal(again.isError, true);
   assert.equal(again.structuredContent.error.code, "nonce_used");
 
   const unknown = await call(env, "probe_write", { nonce: "x".repeat(32), label: "a" });
-  assert.equal(unknown.structuredContent.error.code, "unknown_nonce");
+  assert.equal(unknown.structuredContent.error.code, "nonce_rejected");
+  // 別のキーで作った nonce は通らない
+  const other = await makeNonce("o".repeat(40), "a", clock.now);
+  assert.equal((await call(env, "probe_write", { nonce: other, label: "a" })).structuredContent.error.code, "nonce_rejected");
   assert.equal((await call(env, "probe_write", { nonce: "bad nonce!", label: "a" })).structuredContent.error.code, "invalid_nonce");
   assert.equal((await call(env, "probe_write", { nonce, label: "has space" })).structuredContent.error.code, "invalid_label");
 
@@ -165,7 +172,7 @@ test("write rejects reused, unknown, expired and label-mismatched nonces and rec
   assert.equal((await call(env, "probe_write", { nonce: n3, label: "a" })).isError, false);
 
   const codes = (await getLog(env)).body.calls.filter((c) => !c.ok).map((c) => c.code);
-  for (const code of ["label_mismatch", "nonce_used", "unknown_nonce", "invalid_nonce", "invalid_label", "nonce_expired", "note_too_long"]) {
+  for (const code of ["nonce_rejected", "nonce_used", "invalid_nonce", "invalid_label", "nonce_expired", "note_too_long"]) {
     assert.ok(codes.includes(code), `failure ${code} recorded`);
   }
 });
@@ -229,15 +236,18 @@ test("responses are JSON and not cacheable", async () => {
   assert.equal(res.headers.get("x-content-type-options"), "nosniff");
 });
 
-test("old rows are pruned by age and count", async () => {
+test("old rows are pruned by age and count on every path", async () => {
   const { env, clock, doInstance } = setup();
-  await call(env, "probe_read", { label: "old" });
+  const { nonce } = (await call(env, "probe_read", { label: "old" })).structuredContent;
+  await call(env, "probe_write", { nonce, label: "old" });
+  assert.equal(doInstance.sql.exec("SELECT COUNT(*) AS n FROM used_nonces").toArray()[0].n, 1);
   clock.now += LIMITS.retentionMs + 1;
+  // 期限切れの行は、新しい書き込みがなくても記録の閲覧に出ない
+  assert.deepEqual((await getLog(env)).body.calls, []);
   await call(env, "probe_read", { label: "new" });
   let calls = (await getLog(env)).body.calls;
   assert.deepEqual(calls.map((c) => c.label), ["new"]);
-  const nonces = doInstance.sql.exec("SELECT label FROM nonces").toArray().map((r) => r.label);
-  assert.deepEqual(nonces, ["new"]);
+  assert.equal(doInstance.sql.exec("SELECT COUNT(*) AS n FROM used_nonces").toArray()[0].n, 0);
 
   const saved = LIMITS.maxRows;
   LIMITS.maxRows = 3;
@@ -246,6 +256,9 @@ test("old rows are pruned by age and count", async () => {
     calls = (await getLog(env)).body.calls;
     assert.equal(calls.length, 3);
     assert.deepEqual(calls.map((c) => c.label), ["n4", "n3", "n2"]);
+    // 失敗した書き込みだけが続いても上限を超えない
+    for (let i = 0; i < 7; i++) await call(env, "probe_write", { nonce: "x".repeat(32), label: "f" });
+    assert.equal(doInstance.sql.exec("SELECT COUNT(*) AS n FROM calls").toArray()[0].n, 3);
   } finally {
     LIMITS.maxRows = saved;
   }
@@ -255,4 +268,67 @@ test("keyMatches compares regardless of length", async () => {
   assert.equal(await keyMatches(KEY, KEY), true);
   assert.equal(await keyMatches(KEY.slice(1), KEY), false);
   assert.equal(await keyMatches(undefined, KEY), false);
+});
+
+test("calls with a valid key are rate limited per minute and rejected calls are not recorded", async () => {
+  const { env, clock, doInstance } = setup();
+  const saved = LIMITS.maxCallsPerMinute;
+  LIMITS.maxCallsPerMinute = 3;
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await call(env, "probe_read", { label: "r" })).isError, false);
+    const limited = await call(env, "probe_read", { label: "r" });
+    assert.equal(limited.structuredContent.error.code, "rate_limited");
+    assert.equal(doInstance.sql.exec("SELECT COUNT(*) AS n FROM calls").toArray()[0].n, 3);
+    clock.now += 60 * 1000;
+    assert.equal((await call(env, "probe_read", { label: "r" })).isError, false);
+  } finally {
+    LIMITS.maxCallsPerMinute = saved;
+  }
+});
+
+test("disallowed Origin gets 403 and unsupported MCP-Protocol-Version gets 400, both recorded", async () => {
+  const { env } = setup();
+  let res = await rpc(env, "ping", undefined, { headers: { origin: "https://unrelated.example" } });
+  assert.equal(res.status, 403);
+  res = await rpc(env, "ping", undefined, { headers: { "mcp-protocol-version": "1999-01-01" } });
+  assert.equal(res.status, 400);
+  // 許可した Origin、対応している版、ヘッダーなしは通る
+  assert.equal((await rpc(env, "ping", undefined, { headers: { origin: "https://claude.ai" } })).status, 200);
+  assert.equal((await rpc(env, "ping", undefined, { headers: { "mcp-protocol-version": "2025-06-18" } })).status, 200);
+  assert.equal((await rpc(env, "ping")).status, 200);
+  // 許可リストが空なら、Origin 付きの要求はすべて断る
+  const closed = setup({ env: { ALLOWED_ORIGINS: undefined } }).env;
+  assert.equal((await rpc(closed, "ping", undefined, { headers: { origin: "https://claude.ai" } })).status, 403);
+
+  const calls = (await getLog(env)).body.calls;
+  assert.deepEqual(
+    calls.map((c) => [c.tool, c.code, c.note]),
+    [
+      ["transport", "protocol_version_rejected", "1999-01-01"],
+      ["transport", "origin_rejected", "https://unrelated.example"],
+    ],
+  );
+});
+
+test("oversized body without Content-Length is cut off while streaming", async () => {
+  const { env } = setup();
+  const big = new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", pad: "x".repeat(LIMITS.maxRequestBytes) }));
+  const stream = new ReadableStream({
+    start(c) {
+      for (let i = 0; i < big.length; i += 4096) c.enqueue(big.slice(i, i + 4096));
+      c.close();
+    },
+  });
+  const req = new Request(`https://probe.example/mcp/${KEY}`, { method: "POST", body: stream, duplex: "half" });
+  assert.equal(req.headers.get("content-length"), null);
+  assert.equal((await worker.fetch(req, env)).status, 413);
+});
+
+test("nonces are bound to the key and the label", async () => {
+  const n = await makeNonce(KEY, "a", 1_800_000_000_000);
+  assert.match(n, /^[A-Za-z0-9_-]{16,64}$/);
+  assert.equal(await verifyNonce(KEY, "a", n), 1_800_000_000_000);
+  assert.equal(await verifyNonce(KEY, "b", n), null);
+  assert.equal(await verifyNonce("o".repeat(40), "a", n), null);
+  assert.notEqual(await makeNonce(KEY, "a", 1_800_000_000_000), n);
 });

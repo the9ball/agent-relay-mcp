@@ -17,32 +17,35 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | Worker 名 | `agent-relay-probe`（workers.dev で公開） |
 | MCP | `POST /mcp/<PROBE_KEY>`（Streamable HTTP、JSON 応答のみ、SSE なし） |
 | 記録の閲覧 | `GET /log/<PROBE_KEY>`（直近 200 件の呼び出し） |
-| 状態 | SQLite の Durable Object 1 個。ダミーの nonce と呼び出し記録だけを置き、30 日で消す |
+| 状態 | SQLite の Durable Object 1 個。呼び出しの記録と使用済み nonce だけを置く。記録は 30 日または 2000 件を超えた分から、書き込むたびに消す |
 | 認証 | URL のパスに入る合言葉 `PROBE_KEY`（Worker のシークレット）。OAuth はない |
+| 制限 | 正しいキーでも 1 分に 60 回まで。Origin 付きの要求は `ALLOWED_ORIGINS` にある Origin だけ通し、ほかは 403。対応していない `MCP-Protocol-Version` は 400。本文は 64 KiB まで |
 
 ツールは 2 つだけで、外部への送信やファイル操作などの副作用はない。
 
-- `probe_read`（読み取り扱い）: 時刻と、30 分有効の使い捨て nonce を返す。
-- `probe_write`（書き込み）: `probe_read` の nonce とラベルを記録する。承認の出方を確かめるため、書き込みであることを正直に宣言する（`readOnlyHint: false`）。
+- `probe_read`（読み取り）: 時刻と、30 分有効の使い捨て nonce を返す。nonce は `PROBE_KEY` から導いた鍵とラベルで署名したもので、発行しても状態は増えない。残るのはアクセスの記録だけなので、`readOnlyHint: true` とする。
+- `probe_write`（書き込み）: `probe_read` の nonce とラベルを記録し、nonce を使用済みにする。承認の出方を確かめるため、書き込みであることを正直に宣言する（`readOnlyHint: false`）。
 
-記録には、時刻、ツール、ラベル、成否と失敗理由、読み取りから書き込みまでの時間、User-Agent（先頭 120 文字）、メモが残る。nonce は記録に出さない。
+記録には、時刻、ツール、ラベル、成否と失敗理由、読み取りから書き込みまでの時間、User-Agent（先頭 120 文字）、メモが残る。nonce は記録に出さない。Origin や `MCP-Protocol-Version` で断った要求も、ツール `transport` として理由と値が残る。
 
 `PROBE_KEY` を知っていれば誰でもダミーの記録を書けるので、URL は人に見せない。漏れたら値を替えるか、Worker を止める。Cloudflare のログには URL が残るため、ログとトレースは無効にしている。
+
+ただし、Cloudflare 側のログを無効にしても、コネクタを登録したサービス側の設定や履歴、ブラウザの履歴などに URL が残ることは防げない。URL は試験専用の使い捨ての鍵として扱い、試験が終わったら Worker ごと消す。
 
 ### デプロイ
 
 Cloudflare の操作とシークレットの設定は、所有者が手作業で行う。Worker の入れ物は [the9ball/cloudflare-infra](https://github.com/the9ball/cloudflare-infra) の Terraform で作り、コード、Durable Object、workers.dev はこのリポジトリの wrangler で管理する。
 
 1. cloudflare-infra で `agent-relay-probe` の入れ物を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」）。
-2. `PROBE_KEY` を作る（32 文字以上）。値はコード、Issue、PR に書かない。
+2. コードをデプロイする。この時点では `PROBE_KEY` が未設定なので、Worker はすべての要求を 503 で断る。
+   - **手元の wrangler:** `workers/probe` で `npx wrangler deploy`。
+   - **Workers Builds:** 画面の Create application から新規作成せず、Apply で作った `agent-relay-probe` の Settings > Builds > Connect で、このリポジトリをつなぐ。ルートディレクトリは `workers/probe`。
+3. `PROBE_KEY` を作り（32 文字以上）、設定する。値はコード、Issue、PR に書かない。`wrangler secret put` も画面での設定も、新しい版を作ってデプロイする。
 
    ```sh
    openssl rand -base64 32 | tr '+/' '-_' | tr -d '='
+   npx wrangler secret put PROBE_KEY   # workers/probe で実行。値は対話で貼り付ける
    ```
-
-3. `PROBE_KEY` を設定し、デプロイする。`wrangler.toml` は `PROBE_KEY` を必須にしているため、シークレットがないとデプロイは失敗する。
-   - **手元の wrangler:** `workers/probe` で `npx wrangler secret put PROBE_KEY` を実行してから `npx wrangler deploy`。
-   - **Workers Builds:** シークレットを Cloudflare の画面で設定してから、このリポジトリを接続し、ルートディレクトリを `workers/probe` にする。
 
 4. `https://agent-relay-probe.<アカウントのサブドメイン>.workers.dev/log/<PROBE_KEY>` を開き、`{"calls":[]}` が返ることを確かめる。
 
@@ -70,10 +73,11 @@ Workers Free で動く想定（SQLite の Durable Object は Free で使える�
 
 - 3 回とも `probe_write` が `ok: true` で記録され、途中で人の承認が一度も要らなければ、中継の本体へ進む判断材料になる。3 回の成功は合格の保証ではなく、続けてよいという意味にとどめる。
 - 1 回でも承認待ちで止まる、書き込みが省かれる、ツールが見えない場合は、その経路の拡大を止めて原因を確かめる。セッションが「成功」と表示されただけでは成功と数えない。
+- `/log` は呼び出しが届いた証拠であって、人の承認がなかったことの証明ではない。試行ごとにラベルや note を変え、各サービスのセッション画面と突き合わせて、承認の操作がなかったことを確かめる。
 
 ### 停止と片付け
 
-- **一時停止:** Worker の変数 `PROBE_DISABLED` を `1` にすると、すべての要求を 503 で断る。
+- **一時停止:** Worker の変数 `PROBE_DISABLED` を `1` にすると、正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。
 - **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `agent-relay-probe` の resource ブロックを消して Apply し、Worker と Durable Object のデータを消す。`wrangler delete` で先に消すと、Terraform の State と食い違う。
 
 ## 開発
