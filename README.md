@@ -34,12 +34,10 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 ### デプロイ
 
-Cloudflare の操作とシークレットの設定は、所有者が手作業で行う。Worker の入れ物は [the9ball/cloudflare-infra](https://github.com/the9ball/cloudflare-infra) の Terraform で作り、コード、Durable Object、workers.dev はこのリポジトリの wrangler で管理する。
+Cloudflare の操作とシークレットの設定は、所有者が手作業で行う。Worker の入れ物と Workers Builds の接続は [the9ball/cloudflare-infra](https://github.com/the9ball/cloudflare-infra) の Terraform で作り、コード、Durable Object、workers.dev はこのリポジトリの wrangler で管理する。
 
-1. cloudflare-infra で `agent-relay-probe` の入れ物を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」）。
-2. コードをデプロイする。この時点では `PROBE_KEY` が未設定なので、Worker は `/mcp/` と `/log/` への要求を 503 で断る（ほかのパスは 404）。
-   - **手元の wrangler:** `workers/probe` で `npx wrangler deploy`。
-   - **Workers Builds:** 画面の Create application から新規作成せず、Apply で作った `agent-relay-probe` の Settings > Builds > Connect で、このリポジトリをつなぐ。ルートディレクトリは `workers/probe`。
+1. cloudflare-infra で `agent-relay-probe` の入れ物と Workers Builds の接続を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」と「Workers Builds の接続」）。接続は、このリポジトリの `main` を、ルートディレクトリ `workers/probe` でつなぐ。画面の Settings > Builds > Connect ではつながない。つなぐと Terraform の State と食い違う。
+2. コードをデプロイする。`main` への push ごとに、Workers Builds が `npx wrangler deploy` でデプロイする。つないだだけでは最初のビルドが始まらないので、最初は `main` に commit を push する。この時点では `PROBE_KEY` が未設定なので、Worker は `/mcp/` と `/log/` への要求を 503 で断る（ほかのパスは 404）。Builds が使えないときは、手元の `workers/probe` で `npx wrangler deploy` を実行してもよい。
 3. `PROBE_KEY` を作り（32 文字以上）、設定する。値はコード、Issue、PR に書かない。`wrangler secret put` も画面での設定も、新しい版を作ってデプロイする。
 
    ```sh
