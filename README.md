@@ -28,7 +28,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 記録には、時刻、ツール、ラベル、成否と失敗理由、読み取りから書き込みまでの時間、User-Agent（先頭 120 文字）、メモが残る。nonce は記録に出さない。Origin や `MCP-Protocol-Version` で断った要求も、ツール `transport` として理由と値が残る。
 
-`PROBE_KEY` を知っていれば誰でもダミーの記録を書けるので、URL は人に見せない。漏れたら値を替えるか、Worker を止める。Cloudflare のログには URL が残るため、ログとトレースは無効にしている。
+`PROBE_KEY` を知っていれば誰でもダミーの記録を書けるので、URL は人に見せない。漏れたら値を替えるか、Worker を止める。Cloudflare のログには URL が残るため、`wrangler.toml` で Workers Logs とトレースを明示的に無効にしている。
 
 ただし、Cloudflare 側のログを無効にしても、コネクタを登録したサービス側の設定や履歴、ブラウザの履歴などに URL が残ることは防げない。URL は試験専用の使い捨ての鍵として扱い、試験が終わったら Worker ごと消す。
 
@@ -47,7 +47,12 @@ Cloudflare の操作とシークレットの設定は、所有者が手作業で
    npx wrangler secret put PROBE_KEY   # workers/probe で実行。値は対話で貼り付ける
    ```
 
-4. `https://agent-relay-probe.<アカウントのサブドメイン>.workers.dev/log/<PROBE_KEY>` を開き、`{"calls":[]}` が返ることを確かめる。
+4. 次のように curl で `/log` を読み、`{"calls":[]}` が返ることを確かめる。ブラウザで開くと、キーを含む URL が履歴や同期に残る。
+
+   ```sh
+   read -rs PROBE_KEY   # 値は対話で貼り付ける
+   curl -s "https://agent-relay-probe.<アカウントのサブドメイン>.workers.dev/log/$PROBE_KEY"
+   ```
 
 Workers Free で動く想定（SQLite の Durable Object は Free で使える）。確認が終わったら、cloudflare-infra で resource ブロックを消して Apply し、Worker ごと消す。
 
@@ -73,11 +78,12 @@ Workers Free で動く想定（SQLite の Durable Object は Free で使える�
 
 - 3 回とも `probe_write` が `ok: true` で記録され、途中で人の承認が一度も要らなければ、中継の本体へ進む判断材料になる。3 回の成功は合格の保証ではなく、続けてよいという意味にとどめる。
 - 1 回でも承認待ちで止まる、書き込みが省かれる、ツールが見えない場合は、その経路の拡大を止めて原因を確かめる。セッションが「成功」と表示されただけでは成功と数えない。
+- `probe_read` は nonce を発行して記録も残すが、`readOnlyHint: true` を宣言している。読み取りを自動で承認するクライアントでは、nonce の発行も無人で通る前提の測定になる。中継の本体でこの形を使うかは、改めて判断する。
 - `/log` は呼び出しが届いた証拠であって、人の承認がなかったことの証明ではない。試行ごとにラベルや note を変え、各サービスのセッション画面と突き合わせて、承認の操作がなかったことを確かめる。
 
 ### 停止と片付け
 
-- **一時停止:** 画面で Worker の変数 `PROBE_DISABLED` を `1` にすると、正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。`wrangler.toml` の `keep_vars = true` により、後のデプロイでもこの変数は消えない。
+- **一時停止:** 画面で Worker の変数 `PROBE_DISABLED` を `1` にすると、正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。`wrangler.toml` の `keep_vars = true` により、後のデプロイでもこの変数は消えない。設定した後と、その後にデプロイしたときは、正しいキーの要求が 503 になることを curl で確かめる。
 - **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `agent-relay-probe` の resource ブロックを消して Apply し、Worker と Durable Object のデータを消す。`wrangler delete` で先に消すと、Terraform の State と食い違う。Durable Object を持つ Worker を Terraform の削除だけで消せるかは確かめていない。断られたら、Durable Object を消す migration（`deleted_classes`）を先にデプロイする。
 
 ## 開発

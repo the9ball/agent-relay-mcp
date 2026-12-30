@@ -28,6 +28,12 @@ new_sqlite_classes = ["ProbeDO"]
 [observability]
 enabled = false
 
+[observability.logs]
+enabled = false
+
+[observability.traces]
+enabled = false
+
 # PROBE_KEY は URL のパスに入る合言葉。値は Cloudflare の画面か `wrangler secret put` で設定し、
 # ここには書かない。Terraform で作った空の Worker にはシークレットを先に入れられない場合があるので、
 # [secrets] required は使わない。未設定のうちは、すべての要求を 503 で断る (fail closed)。
