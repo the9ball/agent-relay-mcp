@@ -170,6 +170,9 @@ export class RelayDO {
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_pair ON messages (sender, recipient, created_at)");
     // 宛先ごとの未処理の一覧と件数は、ほかの宛先の行を読まないように宛先から絞る。
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_recipient_live ON messages (recipient, status, expires_at)");
+    // 起こす必要があるかの確認と lease の見直しの時刻は、種類と lease の期限まで索引で絞る
+    // (起こさない種類のメッセージや、lease 中のものがたまっても、読む行数が増えないように)。
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_wake ON messages (recipient, status, kind, lease_expires_at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY,
       at INTEGER NOT NULL,
@@ -510,17 +513,23 @@ export class RelayDO {
     if (!inAlarm && none && !this.wakesStopped() && this.needsWake(now)) await this.ctx.storage.setAlarm(now);
   }
 
-  // 起こす必要のある依頼か結果が 1 件でもあるか。件数は数えず、最初の 1 行で止める
-  // (未処理がたまっても、alarm と呼び出しのたびに読む行数が増えないように)。
+  // 起こす必要のある依頼か結果が 1 件でもあるか。件数は数えず、messages_wake で宛先、状態、種類、
+  // lease の期限まで絞って最初の 1 行で止める。起こさない種類 (info) や lease 中のメッセージが
+  // たまっても、alarm と呼び出しのたびに読む行数は増えない。期限切れの行は、呼び出しのたびの
+  // prune が先に expired にするので、索引で絞った後に読み飛ばす行はほとんど出ない。
   hasPending(agent, now) {
+    const exists = (query, ...params) => this.sql.exec(query, ...params).toArray().length > 0;
     return (
-      this.sql
-        .exec(
-          `SELECT 1 FROM messages WHERE recipient = ? AND status IN ('queued', 'claimed')
-            AND kind IN ('request', 'result') AND expires_at > ? AND (status = 'queued' OR lease_expires_at <= ?) LIMIT 1`,
-          agent, now, now,
-        )
-        .toArray().length > 0
+      exists(
+        `SELECT 1 FROM messages INDEXED BY messages_wake WHERE recipient = ? AND status = 'queued'
+          AND kind IN ('request', 'result') AND expires_at > ? LIMIT 1`,
+        agent, now,
+      ) ||
+      exists(
+        `SELECT 1 FROM messages INDEXED BY messages_wake WHERE recipient = ? AND status = 'claimed'
+          AND kind IN ('request', 'result') AND lease_expires_at <= ? AND expires_at > ? LIMIT 1`,
+        agent, now, now,
+      )
     );
   }
 
@@ -537,14 +546,21 @@ export class RelayDO {
 
   // まだ有効な lease で処理中の依頼と結果のうち、lease がいちばん早く切れる時刻。
   // 処理中の実行が終えずに止まったら、この時刻に見直して起こし直す。
+  // 種類ごとに messages_wake を lease の期限の順に読んで最初の 1 行で止め、小さいほうを取る
+  // (MIN や種類の IN のままでは、lease 中の行をすべて読む)。
   leaseDue(agent, now) {
-    return this.sql
-      .exec(
-        `SELECT MIN(lease_expires_at) AS t FROM messages WHERE recipient = ? AND kind IN ('request', 'result') AND expires_at > ?
-          AND status = 'claimed' AND lease_expires_at > ?`,
-        agent, now, now,
-      )
-      .toArray()[0].t;
+    let due = null;
+    for (const kind of ["request", "result"]) {
+      const row = this.sql
+        .exec(
+          `SELECT lease_expires_at AS t FROM messages INDEXED BY messages_wake WHERE recipient = ? AND status = 'claimed'
+            AND kind = ? AND lease_expires_at > ? AND expires_at > ? ORDER BY lease_expires_at LIMIT 1`,
+          agent, kind, now, now,
+        )
+        .toArray()[0];
+      if (row && (due === null || row.t < due)) due = row.t;
+    }
+    return due;
   }
 
   firesSince(agent, since) {

@@ -966,7 +966,7 @@ test("the queries that run on every call use indexes instead of reading whole ta
   const scans = [...ctx.storage.plans].filter(([q, plan]) => /\bSCAN (messages|events|wake_state)\b/.test(plan) && !/ORDER BY \w+ DESC LIMIT \?$/.test(q));
   assert.deepEqual(scans, []);
   // 宛先ごとの問い合わせは、ほかの宛先の行を読まないよう宛先から絞る。
-  const byRecipient = [...ctx.storage.plans].filter(([q]) => /^SELECT .* FROM messages WHERE recipient = \?/.test(q));
+  const byRecipient = [...ctx.storage.plans].filter(([q]) => /^SELECT .* FROM messages (INDEXED BY \w+ )?WHERE recipient = \?/.test(q));
   assert.ok(byRecipient.length >= 3);
   for (const [q, plan] of byRecipient) assert.match(plan, /USING (COVERING )?INDEX \w+ \(recipient=\?/, q);
   // 受信箱は状態ごとに seq 順の索引で読んで件数で止める。並べ替えるのは、件数で止めた後の結果だけ
@@ -976,6 +976,14 @@ test("the queries that run on every call use indexes instead of reading whole ta
   for (const [q, plan] of inbox) {
     assert.equal(plan.match(/SEARCH messages USING INDEX messages_inbox \(recipient=\? AND status=\?\)/g)?.length, 2, q);
     assert.doesNotMatch(plan, /SEARCH messages [^|]*\| USE TEMP B-TREE/, q);
+  }
+  // 起こす必要があるかの確認と lease の見直しの時刻は、宛先、状態、種類、lease の期限まで索引で絞り、
+  // 並べ替えない (起こさない種類や lease 中のメッセージがたまっても、読む行数が増えない)。
+  const wake = [...ctx.storage.plans].filter(([q]) => q.includes("INDEXED BY messages_wake"));
+  assert.equal(wake.length, 3);
+  for (const [q, plan] of wake) {
+    assert.match(plan, /SEARCH messages USING INDEX messages_wake \(recipient=\? AND status=\? AND kind=\?( AND lease_expires_at[<>]=?\?)?\)/, q);
+    assert.doesNotMatch(plan, /TEMP B-TREE/, q);
   }
   // 2 者間の件数は送り手、宛先、時刻の索引で絞る。
   const pair = [...ctx.storage.plans].filter(([q]) => /WHERE sender = \? AND recipient = \?/.test(q));
@@ -1026,6 +1034,36 @@ test("list_inbox says whether more messages are waiting", async () => {
   for (const id of ids.slice(0, 2)) await ok(env, "claude", "claim", { message_id: id });
   r = await ok(env, "claude", "list_inbox", { limit: 2 });
   assert.equal(r.more, true);
+});
+
+test("lease checks cover both requests and results, and take the earliest lease", async () => {
+  const s = setup();
+  const { env, clock } = s;
+  const MIN = 60 * 1000;
+  const t0 = clock.now;
+  // muse が受け取る結果 R (t0 に claim) と、依頼 B (t0 + 5 分に claim) を、どちらも lease 中にする。
+  const a = await sendRequest(env, "muse", "claude", "l1");
+  const ca = await ok(env, "claude", "claim", { message_id: a.message_id });
+  const done = await ok(env, "claude", "reply_and_ack", { message_id: a.message_id, lease_token: ca.lease_token, body: "result" });
+  await ok(env, "muse", "claim", { message_id: done.reply.message_id });
+  clock.now = t0 + 5 * MIN;
+  const b = await sendRequest(env, "claude", "muse", "l2");
+  await ok(env, "muse", "claim", { message_id: b.message_id });
+  clock.now = t0 + 6 * MIN;
+  const c = await sendRequest(env, "claude", "muse", "l3");
+  await ok(env, "muse", "claim", { message_id: c.message_id });
+  const lease = LIMITS.leaseMs;
+  // いちばん早い lease は結果 R のもの。
+  assert.equal(s.doInstance.leaseDue("muse", clock.now), t0 + lease);
+  assert.equal(s.doInstance.hasPending("muse", clock.now), false);
+  // R の lease が切れたら、claim 済みの結果も起こす対象になり、次に早いのは依頼 B の lease。
+  clock.now = t0 + lease + 1;
+  assert.equal(s.doInstance.hasPending("muse", clock.now), true);
+  assert.equal(s.doInstance.leaseDue("muse", clock.now), t0 + 5 * MIN + lease);
+  // R を claim し直すと、R の lease は B より後になるが、いちばん早いのは B のまま。
+  await ok(env, "muse", "claim", { message_id: done.reply.message_id });
+  assert.equal(s.doInstance.hasPending("muse", clock.now), false);
+  assert.equal(s.doInstance.leaseDue("muse", clock.now), t0 + 5 * MIN + lease);
 });
 
 test("a result wakes the agent that sent the request", async () => {
