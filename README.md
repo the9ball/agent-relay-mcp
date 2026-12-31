@@ -100,18 +100,18 @@ routine の saved prompt には、少なくとも次を書く。
    ```
 
 4. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
-5. 各サービスにコネクタ（`/mcp/<そのエージェントのキー>`）を登録し、`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
+5. 各サービスにコネクタを登録する。ヘッダーを付けられるサービスは `/mcp` と Bearer で、付けられないサービス（claude.ai のコネクタなど）は `/mcp/<そのエージェントのキー>` で登録する。`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
 6. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
 
-#### キーを URL に入れるときの注意
+キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
+
+### キーを URL に入れるときの注意
 
 Workers Logs とトレースを無効にしていても、独自ドメインではゾーンの [Security Analytics](https://developers.cloudflare.com/waf/analytics/security-analytics/) と [Security Events](https://developers.cloudflare.com/waf/analytics/security-events/) に、URL のパスを含む要求のサンプルが残ることがある。Security Analytics は遮断しなかった要求も対象で、Free プランにもある。
 
-- ヘッダーを付けられる呼び出しでは、パスにキーを入れず `Authorization: Bearer <キー>` を使う。特に `/export` と `/admin/wake-reset` の管理キーは、常に Bearer で渡す。
+- ヘッダーを付けられる呼び出しでは、パスにキーを入れず `Authorization: Bearer <キー>` を使う。`/admin/wake-reset` は Bearer だけを受ける。`/export` はパスのキーも受けるが、Bearer で渡す。
 - claude.ai のコネクタのようにヘッダーを付けられず、パスにキーが要る接続は、Cloudflare のアカウントでこれらの画面を見られる人が限られていることを確かめてから使う。
 - これらの画面やログの生データ、スクリーンショットを人やエージェントに渡さない。
-
-キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
 
 ### 気をつけること
 
