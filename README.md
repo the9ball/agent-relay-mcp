@@ -27,7 +27,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | 接続 | `https://the9ball-agent-relay.the9ball.net/mcp` と `Authorization: Bearer <キー>`（ヘッダーを付けられない接続は `/mcp/<キー>`） |
 | 認証 | エージェントごとのキー（シークレット `RELAY_KEY_<名前>`）。送信者はキーで決まり、引数では変えられない |
 | 書き出し | `GET /export` と `Authorization: Bearer <管理キー>`（`/export/<管理キー>` も受けるが、キーがログに残りうるので使わない）。直近のメッセージ、記録、起こし方の状態を JSON で返す。メッセージの中身は変えない（期限切れの整理と、保存期間を過ぎた行の削除は行う） |
-| ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効。ただし独自ドメインでは、ゾーンの Security Analytics と Security Events に、遮断しなかった要求も含めてパスが残ることがある（下の「キーを URL に入れるときの注意」） |
+| ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効。ただし独自ドメインでは、ゾーンの Security Analytics と Security Events にパスが残ることがある。Security Analytics は遮断しなかった要求も対象（下の「キーを URL に入れるときの注意」） |
 
 ### ツール
 
