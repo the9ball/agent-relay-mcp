@@ -83,10 +83,15 @@ routine の saved prompt には、少なくとも次を書く。
 
 ### 準備
 
-手順 1 と 2 は、最初に公開したときの順番を残している。今の `wrangler.toml`（独自ドメインあり、`workers_dev = false`）から作り直すときは、ホスト名に既存の DNS レコードやほかの Worker の独自ドメインがないことを確かめ、cloudflare-infra の WAF を、Worker と Builds の接続より先に Apply してからデプロイし、`/healthz` は独自ドメインで確かめる。この場合、手順 1 の workers.dev を有効にする手当てと、手順 2.4 と 6 は使わない。
+手順 1 と 2 は、最初に公開したときの順番を残している。今の `wrangler.toml`（独自ドメインあり、`workers_dev = false`）から作り直すときは、手順 1 と 2 の PR のマージをやり直さず、次の順で進める。Worker と Builds の接続が State にも Cloudflare にもないことを前提にする。
+
+- ホスト名に既存の DNS レコードやほかの Worker の独自ドメインがないことを確かめる。
+- cloudflare-infra の main には、WAF、レート制限、Worker、Builds の接続の定義がすでにそろっていて、そのまま Apply すると順番がつかない。WAF とレート制限がないか今の定義と違うときは、対象を絞った Apply（`cloudflare_ruleset.waf_custom` と `cloudflare_ruleset.rate_limit` だけ。VCS につないだ Workspace では、対象を指定した Run を API で作る）などで WAF とレート制限を先に反映させ、反映されたことを確かめる（Worker と Builds の接続を先に作ると、遮断の規則がかからない入口が開く）。この Apply の前に、読み取り専用のトークンと同じ権限に Zone WAF の編集を加えた一時的なトークンに差し替え、終わったら読み取り専用のトークンに戻して一時的なトークンを失効させる。
+- 次に、cloudflare-infra の README の「新しい Worker を追加する」の手順 2 と 3 に沿って、Worker と Builds の接続を Apply する（定義はすでにあるので、その手順 1 の PR とマージで始まる Run はない）。Plan は `cloudflare_worker.agent_relay` と `restapi_object.agent_relay_builds` の add 2 だけ（change 0、destroy 0）であることを確かめる。違っていたら止め、cloudflare-infra の README の「復旧」を見る。シークレットはその手順 4 ではなく、このリポジトリの手順 3 と 4 の順で入れる。
+- つないだだけでは本番のビルドが始まらないことがあるので、そのときはこのリポジトリの main に commit を push する。ビルドが成功したら `/healthz` を独自ドメインで確かめてから、手順 3 へ進む。手順 1 の workers.dev を有効にする手当てと、手順 2.4 と 6 は使わない。
 
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。中継の本体を入れる PR（#4）は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。#4 のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
-2. WAF を通る独自ドメインに移す。workers.dev は下の準備の手順 6 で閉じる。閉じるまでは、ゾーンの WAF とレート制限を通らない workers.dev の入口も残る。独自ドメインへは次の順で移す。
+2. WAF を通る独自ドメインに移す（最初に公開したときの順番。今の状態は上の前文を参照）。workers.dev は下の準備の手順 6 で閉じる。閉じるまでは、ゾーンの WAF とレート制限を通らない workers.dev の入口も残る。独自ドメインへは次の順で移す。
    1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp` と `/mcp/` 配下にかかる（`/mcp` は以前から対象）。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
    2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。マージの前に、そのホスト名に既存の DNS レコードや、ほかの Worker の独自ドメインがないことを確かめる（ほかの Worker の独自ドメインは、Workers Builds のデプロイで確認なしに付け替えられる。既存の DNS レコードがあると、デプロイが失敗することがある）。
    3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、ビルドトークンの権限と、そのホスト名に既存の DNS レコードがないかを確かめる。
@@ -102,7 +107,7 @@ routine の saved prompt には、少なくとも次を書く。
 
 4. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
 5. 各サービスに、独自ドメインの URL でコネクタを登録する。ヘッダーを付けられるサービスは `/mcp` と Bearer で、付けられないサービス（claude.ai のコネクタなど）は `/mcp/<そのエージェントのキー>` で登録する。`list_inbox` が成功すること（最初から準備した場合は空で返ること）と、`/export` に呼び出しが残ることを確かめる。
-6. 独自ドメインでコネクタが動くこと（routine に登録したコネクタも workers.dev の URL を使っていないこと）を確かめたら、`workers_dev = false` にする PR で workers.dev を閉じる。マージの後の本番のビルドが成功したら、workers.dev の `/healthz` が `{"ok":true}` を返さなくなったこと（止まるまで少しかかることがある）と、独自ドメインの `/healthz` が引き続き `{"ok":true}` を返すことを確かめる（Preview は `preview_urls = false` で、もとから URL を持たない）。最初に閉じる前には、独自ドメインで Claude の `send` と、Dot と Muse の `list_inbox`、`claim`、`ack` が通るのを確かめた。
+6. 独自ドメインでコネクタが動くこと（routine に登録したコネクタも workers.dev の URL を使っていないこと）を確かめたら、`workers_dev = false` にする PR で workers.dev を閉じる。マージの後の本番のビルドが成功したら、workers.dev の `/healthz` が `{"ok":true}` を返さなくなったこと（止まるまで少しかかることがある）と、独自ドメインの `/healthz` が引き続き `{"ok":true}` を返すことを確かめる。一時的なエラーを閉じた結果と取り違えないよう、画面の Settings > Domains & Routes でも、workers.dev が無効で独自ドメインが有効なことを確かめる（Preview は `preview_urls = false` で、もとから URL を持たない）。最初に閉じる前には、独自ドメインで Claude の `send` と、Dot と Muse の `list_inbox`、`claim`、`ack` が通るのを確かめた。
 7. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
 
 キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
