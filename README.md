@@ -84,7 +84,12 @@ routine の saved prompt には、少なくとも次を書く。
 ### 準備
 
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。この PR は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。この PR のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
-2. cloudflare-infra で、`the9ball-agent-relay.the9ball.net` 向けの WAF（使わないパスの遮断）と、`/mcp/` 配下へのレート制限を足す PR をマージし、Apply する（`/export` と `/admin/wake-reset` は管理キーで守り、レート制限はかけない）。その後で、独自ドメインを足す PR をマージする（WAF より先に独自ドメインができると、WAF を通らない入口が開く）。本番のビルドが成功したら、証明書の発行を数分待ち、`https://the9ball-agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる（ビルドが失敗したときは、そのホスト名に既存の DNS レコードがないことと、ビルドトークンの権限を確かめる）。確かめたら、workers.dev の URL で登録したコネクタや routine の設定があれば独自ドメインの URL に登録し直し、`workers_dev = false` にする PR で workers.dev を閉じる。
+2. WAF を通る独自ドメインに移し、workers.dev を閉じる。次の順で行う。
+   1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `the9ball-agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp/` 配下にかかる。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
+   2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、WAF を通らない入口が開く。
+   3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://the9ball-agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、そのホスト名に既存の DNS レコードがないことと、ビルドトークンの権限を確かめる。
+   4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す。
+   5. `workers_dev = false` にする PR で workers.dev を閉じる。
 3. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
 
    ```sh
