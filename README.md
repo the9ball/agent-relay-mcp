@@ -21,7 +21,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 | 項目 | 内容 |
 |---|---|
-| Worker 名 | `agent-relay`（独自ドメイン `the9ball-agent-relay.the9ball.net` で公開。workers.dev は確かめ終わるまで残す） |
+| Worker 名 | `agent-relay`（独自ドメイン `the9ball-agent-relay.the9ball.net` で公開。workers.dev は確かめて登録し直すまで残す） |
 | 状態 | SQLite の Durable Object 1 個（`RelayDO`）。メッセージ、記録、起こし方の状態を持つ |
 | MCP | Streamable HTTP、応答は JSON だけ。版は `2026-07-28`（`initialize` のない形）と、`initialize` で始める `2025-11-25` / `2025-06-18` / `2025-03-26` |
 | 接続 | `https://the9ball-agent-relay.the9ball.net/mcp/<キー>`、または `/mcp` と `Authorization: Bearer <キー>` |
@@ -85,8 +85,8 @@ routine の saved prompt には、少なくとも次を書く。
 
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。この PR は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。この PR のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
 2. WAF を通る独自ドメインに移し、workers.dev を閉じる。次の順で行う。
-   1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `the9ball-agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp/` 配下にかかる。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
-   2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、WAF を通らない入口が開く。
+   1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `the9ball-agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp` と `/mcp/` 配下にかかる（`/mcp` は以前から対象）。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
+   2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。
    3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://the9ball-agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、そのホスト名に既存の DNS レコードがないことと、ビルドトークンの権限を確かめる。
    4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す。
    5. `workers_dev = false` にする PR で workers.dev を閉じる。

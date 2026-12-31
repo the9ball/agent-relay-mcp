@@ -2,7 +2,7 @@ name = "agent-relay"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 # 独自ドメインで公開する。WAF とレート制限は cloudflare-infra の terraform/waf.tf にある。
-# workers.dev は、独自ドメインで /healthz を確かめるまで残し、その後の PR で無効にする。
+# workers.dev は、独自ドメインで /healthz を確かめて登録し直すまで残し、その後の PR で無効にする。
 workers_dev = true
 routes = [
   { pattern = "the9ball-agent-relay.the9ball.net", custom_domain = true },
