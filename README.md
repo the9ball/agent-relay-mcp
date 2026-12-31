@@ -26,8 +26,8 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | MCP | Streamable HTTP、応答は JSON だけ。版は `2026-07-28`（`initialize` のない形）と、`initialize` で始める `2025-11-25` / `2025-06-18` / `2025-03-26` |
 | 接続 | `https://the9ball-agent-relay.the9ball.net/mcp/<キー>`、または `/mcp` と `Authorization: Bearer <キー>` |
 | 認証 | エージェントごとのキー（シークレット `RELAY_KEY_<名前>`）。送信者はキーで決まり、引数では変えられない |
-| 書き出し | `GET /export/<管理キー>`（または Bearer）。直近のメッセージ、記録、起こし方の状態を JSON で返す。メッセージの中身は変えない（期限切れの整理と、保存期間を過ぎた行の削除は行う） |
-| ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効 |
+| 書き出し | `GET /export` と `Authorization: Bearer <管理キー>`（`/export/<管理キー>` も受けるが、キーがログに残りうるので使わない）。直近のメッセージ、記録、起こし方の状態を JSON で返す。メッセージの中身は変えない（期限切れの整理と、保存期間を過ぎた行の削除は行う） |
+| ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効。ただし独自ドメインでは、ゾーンの Security Analytics と Security Events に、遮断しなかった要求も含めてパスが残ることがある（下の「キーを URL に入れるときの注意」） |
 
 ### ツール
 
@@ -83,13 +83,13 @@ routine の saved prompt には、少なくとも次を書く。
 
 ### 準備
 
-1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。この PR は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。この PR のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
+1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。中継の本体を入れる PR（#4）は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。#4 のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
 2. WAF を通る独自ドメインに移し、workers.dev を閉じる。次の順で行う。
    1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `the9ball-agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp` と `/mcp/` 配下にかかる（`/mcp` は以前から対象）。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
    2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。
    3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://the9ball-agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、そのホスト名に既存の DNS レコードがないことと、ビルドトークンの権限を確かめる。
-   4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す。
-   5. `workers_dev = false` にする PR で workers.dev を閉じる。
+   4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す。登録し直したら、独自ドメインで害のない認証付きの操作（`list_inbox` など）が成功することを確かめる。
+   5. `workers_dev = false` にする PR で workers.dev を閉じる。マージの後で、workers.dev の URL に届かなくなったことを確かめる（Preview は `preview_urls = false` で、もとから URL を持たない）。
 3. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
 
    ```sh
@@ -102,6 +102,14 @@ routine の saved prompt には、少なくとも次を書く。
 4. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
 5. 各サービスにコネクタ（`/mcp/<そのエージェントのキー>`）を登録し、`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
 6. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
+
+#### キーを URL に入れるときの注意
+
+Workers Logs とトレースを無効にしていても、独自ドメインではゾーンの [Security Analytics](https://developers.cloudflare.com/waf/analytics/security-analytics/) と [Security Events](https://developers.cloudflare.com/waf/analytics/security-events/) に、URL のパスを含む要求のサンプルが残ることがある。Security Analytics は遮断しなかった要求も対象で、Free プランにもある。
+
+- ヘッダーを付けられる呼び出しでは、パスにキーを入れず `Authorization: Bearer <キー>` を使う。特に `/export` と `/admin/wake-reset` の管理キーは、常に Bearer で渡す。
+- claude.ai のコネクタのようにヘッダーを付けられず、パスにキーが要る接続は、Cloudflare のアカウントでこれらの画面を見られる人が限られていることを確かめてから使う。
+- これらの画面やログの生データ、スクリーンショットを人やエージェントに渡さない。
 
 キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
 
