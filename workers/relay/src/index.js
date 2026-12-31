@@ -18,6 +18,7 @@ export const LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 export const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 const META_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO = { name: "agent-relay", version: "0.2.0" };
 const MAX_REQUEST_BYTES = 96 * 1024;
 const MIN_KEY_LENGTH = 32;
@@ -164,6 +165,13 @@ function agentKeys(env) {
     .filter((e) => typeof e.key === "string" && e.key.length >= MIN_KEY_LENGTH);
 }
 
+// 同じキーを 2 か所に入れると、誰の呼び出しか、管理の操作かが曖昧になる。その時は全部を断る。
+function keysConflict(env) {
+  const keys = agentKeys(env).map((e) => e.key);
+  if (typeof env.RELAY_ADMIN_KEY === "string" && env.RELAY_ADMIN_KEY.length >= MIN_KEY_LENGTH) keys.push(env.RELAY_ADMIN_KEY);
+  return new Set(keys).size !== keys.length;
+}
+
 // 一致したエージェント名を返す。早く抜けないよう、全員のキーと比べる。
 export async function identify(env, presented) {
   let found = null;
@@ -233,6 +241,13 @@ export async function handleMcpMessage(env, agent, msg, headers) {
   }
   const isNotification = !("id" in msg);
   const { id, method, params } = msg;
+  // 要求の ID は文字列か整数だけ (null は不可)。
+  if (!isNotification && !(typeof id === "string" || Number.isInteger(id))) {
+    return { status: 400, body: rpcError(null, -32600, "Invalid Request: id must be a string or an integer"), reject: "invalid_id", note: String(id) };
+  }
+  if (params !== undefined && (typeof params !== "object" || params === null || Array.isArray(params))) {
+    return { status: 400, body: rpcError(id, -32602, "Invalid params: params must be an object"), reject: "invalid_params", note: "params" };
+  }
   const meta = params && typeof params === "object" ? params._meta : undefined;
   const metaVersion = meta && typeof meta === "object" ? meta[META_VERSION] : undefined;
   const headerVersion = headers.get("mcp-protocol-version");
@@ -242,6 +257,9 @@ export async function handleMcpMessage(env, agent, msg, headers) {
     // 2026-07-28: ヘッダーと本文の食い違いは 400 と HeaderMismatch (-32020)。
     const mismatch = (detail) => ({ status: 400, body: rpcError(id, -32020, `Header mismatch: ${detail}`), reject: "header_mismatch", note: detail });
     if (headerVersion === null) return mismatch("MCP-Protocol-Version header is missing");
+    if (metaVersion === undefined) {
+      return { status: 400, body: rpcError(id, -32602, `Invalid params: _meta ${META_VERSION} is required`), reject: "invalid_params", note: "protocolVersion missing" };
+    }
     if (metaVersion !== headerVersion) return mismatch("MCP-Protocol-Version does not match _meta protocolVersion");
     if (headers.get("mcp-method") !== method) return mismatch("Mcp-Method does not match method");
     if (method === "tools/call") {
@@ -250,6 +268,16 @@ export async function handleMcpMessage(env, agent, msg, headers) {
       if (decodeHeaderValue(raw) !== (params && params.name)) return mismatch("Mcp-Name does not match params.name");
     }
     if (isNotification) return { status: 202, body: null };
+    // 必須の _meta が欠けた要求は 400 と Invalid params (-32602)。
+    const caps = meta && typeof meta === "object" ? meta[META_CLIENT_CAPABILITIES] : undefined;
+    if (typeof caps !== "object" || caps === null || Array.isArray(caps)) {
+      return {
+        status: 400,
+        body: rpcError(id, -32602, `Invalid params: _meta ${META_CLIENT_CAPABILITIES} is required`),
+        reject: "invalid_params",
+        note: "clientCapabilities missing",
+      };
+    }
     const done = (result) => ({ status: 200, body: rpcResult(id, { ...result, resultType: "complete", _meta: { [META_SERVER_INFO]: SERVER_INFO } }) });
     if (method === "server/discover") {
       return done({
@@ -340,6 +368,7 @@ async function reject(env, agent, code, value, req) {
 
 async function handleMcp(req, env, presented) {
   if (agentKeys(env).length === 0) return json({ error: "relay is not configured" }, 503);
+  if (keysConflict(env)) return json({ error: "relay keys are misconfigured" }, 503);
   const agent = presented ? await identify(env, presented) : null;
   if (!agent) return json({ error: "not found" }, 404);
   if (env.RELAY_DISABLED === "1") return json({ error: "relay is disabled" }, 503);
@@ -376,6 +405,7 @@ async function handleMcp(req, env, presented) {
 
 async function adminAllowed(env, presented) {
   if (typeof env.RELAY_ADMIN_KEY !== "string" || env.RELAY_ADMIN_KEY.length < MIN_KEY_LENGTH) return null;
+  if (keysConflict(env)) return null;
   return presented ? keyMatches(presented, env.RELAY_ADMIN_KEY) : false;
 }
 

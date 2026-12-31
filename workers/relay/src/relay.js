@@ -432,6 +432,22 @@ export class RelayDO {
 
   // ---- 起こす (/fire) ----
 
+  // RELAY_DISABLED (中継全体) と WAKE_DISABLED (起こし方だけ) のどちらでも /fire を送らない。
+  wakesStopped() {
+    return this.env.WAKE_DISABLED === "1" || this.env.RELAY_DISABLED === "1";
+  }
+
+  // 起こす必要のある状態が SQLite に残っているか (alarm を失っても、ここから立て直せる)。
+  needsWake(now) {
+    for (const agent of configuredAgents(this.env)) {
+      if (!wakeConfig(this.env, agent)) continue;
+      const st = this.sql.exec("SELECT breaker, inflight_at FROM wake_state WHERE agent = ?", agent).toArray()[0];
+      if (st && st.breaker) continue;
+      if ((st && st.inflight_at !== null) || this.pendingFor(agent, now) > 0) return true;
+    }
+    return false;
+  }
+
   wantWake(agent, now) {
     if (!wakeConfig(this.env, agent)) return;
     this.wakeState(agent);
@@ -452,11 +468,16 @@ export class RelayDO {
     const now = this.now();
     const at = this._pendingAlarm;
     this._pendingAlarm = undefined;
-    if (at === undefined || at === Infinity) return;
+    if (typeof this.ctx.storage.setAlarm !== "function") return;
     const current = await this.ctx.storage.getAlarm();
-    if (current === null || current === undefined || at < current || (inAlarm && current <= now)) {
-      await this.ctx.storage.setAlarm(at);
+    const none = current === null || current === undefined || (inAlarm && current <= now);
+    if (at !== undefined && at !== Infinity) {
+      if (none || at < current) await this.ctx.storage.setAlarm(at);
+      return;
     }
+    // 予定がなくても、保存済みの依頼が起こされないまま残らないように見直す
+    // (前の呼び出しで alarm の設定が失敗した、または途中で Durable Object が入れ替わった場合)。
+    if (!inAlarm && none && !this.wakesStopped() && this.needsWake(now)) await this.ctx.storage.setAlarm(now);
   }
 
   pendingFor(agent, now) {
@@ -539,7 +560,7 @@ export class RelayDO {
       gen, now, deadline, now, agent,
     );
     this.event({ at: now, agent, action: "fire", ok: true, code: "sending", note: `gen ${gen}` });
-    return { agent, gen, deadline };
+    return { agent, gen, at: now, deadline };
   }
 
   async fire(plan, cfg, fetchImpl) {
@@ -557,6 +578,7 @@ export class RelayDO {
           "content-type": "application/json",
         },
         body: JSON.stringify({ text }),
+        redirect: "manual",
         signal: AbortSignal.timeout(WAKE.fetchTimeoutMs),
       });
     } catch (e) {
@@ -572,6 +594,8 @@ export class RelayDO {
       }
       return { kind: "ok", status: res.status, sessionId };
     }
+    // 転送は追わない (Fire URL のほかに送らない)。設定の誤りとして止める。
+    if (res.status >= 300 && res.status < 400) return { kind: "permanent", status: res.status };
     const retryAfter = Number(res.headers.get("retry-after"));
     if (res.status === 429) return { kind: "rate_limited", status: 429, retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : null };
     if (res.status >= 400 && res.status < 500) return { kind: "permanent", status: res.status };
@@ -580,6 +604,12 @@ export class RelayDO {
 
   applyFireResult(plan, result, now) {
     const { agent } = plan;
+    // この回の試行がもう現在のものでなければ、状態を上書きしない。
+    const st = this.wakeState(agent);
+    if (st.gen !== plan.gen || st.inflight_at !== plan.at) {
+      this.event({ at: now, agent, action: "fire_result", ok: false, code: "stale", note: `gen ${plan.gen}` });
+      return;
+    }
     if (result.kind === "ok") {
       this.sql.exec("UPDATE wake_state SET last_status = ?, last_session_id = ? WHERE agent = ?", `http_${result.status}`, result.sessionId, agent);
       this.event({ at: now, agent, action: "fire_result", ok: true, code: `http_${result.status}`, note: result.sessionId });
@@ -613,10 +643,10 @@ export class RelayDO {
     this._alarmRunning = true;
     try {
       this.prune(now);
-      if (this.env.WAKE_DISABLED !== "1") {
+      if (!this.wakesStopped()) {
         for (const agent of configuredAgents(this.env)) {
           const cfg = wakeConfig(this.env, agent);
-          if (!cfg) continue;
+          if (!cfg || this.wakesStopped()) continue;
           const plan = this.planWake(agent, this.now());
           if (!plan) continue;
           const result = await this.fire(plan, cfg, fetchImpl);
@@ -634,9 +664,13 @@ export class RelayDO {
 
   resetWake(agent, now) {
     if (!configuredAgents(this.env).includes(agent)) throw new RelayError("unknown_agent", "no such agent");
-    this.wakeState(agent);
+    const st = this.wakeState(agent);
+    // 期限内の起こしは残す (結果が分からないまま 2 つ目を起こさない。届いた結果もこの回のものとして受ける)。
+    const keepInflight = st.inflight_at !== null && now < st.inflight_deadline;
     this.sql.exec(
-      "UPDATE wake_state SET breaker = NULL, no_ack = 0, inflight_at = NULL, inflight_deadline = NULL, next_fire_at = 0 WHERE agent = ?",
+      keepInflight
+        ? "UPDATE wake_state SET breaker = NULL, no_ack = 0, next_fire_at = 0 WHERE agent = ?"
+        : "UPDATE wake_state SET breaker = NULL, no_ack = 0, inflight_at = NULL, inflight_deadline = NULL, next_fire_at = 0 WHERE agent = ?",
       agent,
     );
     this.event({ at: now, agent, action: "wake_reset", ok: true });

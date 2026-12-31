@@ -71,8 +71,10 @@ function setup({ env: extra = {}, wake = false } = {}) {
     if (next instanceof Error) throw next;
     return next ?? new Response(JSON.stringify({ type: "routine_fire", claude_code_session_id: "session_01TEST" }), { status: 200 });
   };
+  // Durable Object と同じく、alarm を動かす時に予定を消す。
   const runAlarm = async () => {
     const at = await ctx.storage.getAlarm();
+    await ctx.storage.deleteAlarm();
     await doInstance.alarm();
     return at;
   };
@@ -708,4 +710,126 @@ test("helpers: keyMatches and header decoding", async () => {
   assert.equal(decodeHeaderValue("plain"), "plain");
   assert.equal(decodeHeaderValue(`=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode("世界")))}?=`), "世界");
   assert.equal(decodeHeaderValue("=?base64?@@@?="), "=?base64?@@@?=");
+});
+
+// ---- レビューの指摘への対応 ----
+
+test("RELAY_DISABLED also stops wakes that were already scheduled", async () => {
+  const s = setup({ wake: true });
+  await sendRequest(s.env, "muse", "claude", "k1");
+  assert.equal(await s.ctx.storage.getAlarm(), T0);
+  s.env.RELAY_DISABLED = "1";
+  await s.runAlarm();
+  s.clock.now += 60 * 60 * 1000;
+  await s.runAlarm();
+  assert.equal(s.fires.length, 0);
+});
+
+test("an admin reset during an in-flight fire keeps that attempt; its late result still applies", async () => {
+  const s = setup({ wake: true });
+  await sendRequest(s.env, "muse", "claude", "x1");
+  let release;
+  const gate = new Promise((r) => (release = r));
+  s.doInstance.fetchImpl = async (url) => {
+    s.fires.push({ url, at: s.clock.now });
+    await gate;
+    return new Response("{}", { status: 500 });
+  };
+  const running = s.runAlarm();
+  await new Promise((r) => setImmediate(r));
+  const res = await worker.fetch(
+    new Request("https://relay.example/admin/wake-reset", { method: "POST", headers: { authorization: `Bearer ${ADMIN}` }, body: '{"agent":"claude"}' }),
+    s.env,
+  );
+  assert.deepEqual(await res.json(), { reset: "claude" });
+  release();
+  await running;
+  let { body } = await exportAll(s.env);
+  const w = body.wake.find((x) => x.agent === "claude");
+  assert.ok(w.inflight_since !== null, "the attempt is still in flight");
+  assert.equal(w.last_status, "http_500");
+  // 結果が分からない間は、reset の後でも 2 つ目を起こさない。
+  s.clock.now += WAKE.ackTimeoutMs - 1;
+  await s.runAlarm();
+  assert.equal(s.fires.length, 1);
+
+  // 現在の試行でない結果は上書きしない。
+  s.doInstance.applyFireResult({ agent: "claude", gen: 999, at: 0 }, { kind: "permanent", status: 401 }, s.clock.now);
+  ({ body } = await exportAll(s.env));
+  assert.equal(body.wake.find((x) => x.agent === "claude").breaker, null);
+  assert.ok(body.events.some((e) => e.code === "stale"));
+});
+
+test("a lost alarm is restored by the next call, including an idempotent retry", async () => {
+  const s = setup({ wake: true });
+  const sent = await sendRequest(s.env, "muse", "claude", "l1");
+  // alarm の設定が失われた (DO の入れ替わりなど)。
+  await s.ctx.storage.deleteAlarm();
+  const again = await ok(s.env, "muse", "send", { to: "claude", kind: "request", body: "dummy request", idempotency_key: "l1" });
+  assert.equal(again.duplicate, true);
+  assert.equal(again.message_id, sent.message_id);
+  assert.equal(await s.ctx.storage.getAlarm(), s.clock.now);
+  await s.runAlarm();
+  assert.equal(s.fires.length, 1);
+
+  // 起こした後の期限の alarm が失われても、次の呼び出しで見直す。
+  await s.ctx.storage.deleteAlarm();
+  await ok(s.env, "dot", "list_inbox");
+  assert.ok((await s.ctx.storage.getAlarm()) !== null);
+
+  // 止めている間は見直さない。
+  const off = setup({ wake: true, env: { WAKE_DISABLED: "1" } });
+  await sendRequest(off.env, "muse", "claude", "l2");
+  await off.ctx.storage.deleteAlarm();
+  await ok(off.env, "dot", "list_inbox");
+  assert.equal(await off.ctx.storage.getAlarm(), null);
+});
+
+test("2026-07-28 requests without required _meta or with a bad id are refused before any tool runs", async () => {
+  const { env } = setup();
+  const cases = [];
+  let r = modern("tools/call", { name: "send", arguments: { to: "dot", kind: "info", body: "x", idempotency_key: "m1" } });
+  delete r.body.params._meta["io.modelcontextprotocol/clientCapabilities"];
+  cases.push([r, 400, -32602]);
+  r = modern("tools/call", { name: "send", arguments: { to: "dot", kind: "info", body: "x", idempotency_key: "m2" } });
+  r.body.params._meta["io.modelcontextprotocol/clientCapabilities"] = "yes";
+  cases.push([r, 400, -32602]);
+  r = modern("tools/call", { name: "send", arguments: { to: "dot", kind: "info", body: "x", idempotency_key: "m3" } });
+  delete r.body.params._meta["io.modelcontextprotocol/protocolVersion"];
+  cases.push([r, 400, -32602]);
+  r = modern("tools/call", { name: "send", arguments: { to: "dot", kind: "info", body: "x", idempotency_key: "m4" } });
+  r.body.id = null;
+  cases.push([r, 400, -32600]);
+  r = modern("tools/call", { name: "send", arguments: { to: "dot", kind: "info", body: "x", idempotency_key: "m5" } });
+  r.body.id = 1.5;
+  cases.push([r, 400, -32600]);
+  for (const [req, status, code] of cases) {
+    const res = await post(env, req.body, { headers: req.headers });
+    assert.equal(res.status, status, JSON.stringify(req.body));
+    assert.equal((await res.json()).error.code, code);
+  }
+  // 2025 系でも null の ID は断る。
+  const res = await post(env, { jsonrpc: "2.0", id: null, method: "tools/call", params: { name: "list_inbox", arguments: {} } });
+  assert.equal(res.status, 400);
+  const { body } = await exportAll(env);
+  assert.equal(body.messages.length, 0);
+  assert.ok(!body.events.some((e) => e.action === "tool:send"));
+});
+
+test("Fire redirects are not followed and stop wakes; duplicated keys fail closed", async () => {
+  const s = setup({ wake: true });
+  s.fireResponses.push(new Response(null, { status: 302, headers: { location: "https://api.anthropic.com/elsewhere" } }));
+  await sendRequest(s.env, "muse", "claude", "rd1");
+  await s.runAlarm();
+  assert.equal(s.fires[0].init.redirect, "manual");
+  const { body } = await exportAll(s.env);
+  assert.equal(body.wake.find((x) => x.agent === "claude").breaker, "fire_http_302");
+
+  const dup = setup({ env: { RELAY_KEY_DOT: KEYS.claude } });
+  let res = await rpc(dup.env, "tools/list");
+  assert.equal(res.status, 503);
+  const adminDup = setup({ env: { RELAY_ADMIN_KEY: KEYS.muse } });
+  res = await rpc(adminDup.env, "tools/list");
+  assert.equal(res.status, 503);
+  assert.equal((await exportAll(adminDup.env)).status, 503);
 });
