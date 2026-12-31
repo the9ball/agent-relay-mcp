@@ -167,7 +167,10 @@ export class RelayDO {
     // Durable Object は読んだ行の数で課金され、Free プランの上限を超えるとアカウントの SQLite の
     // Durable Object がすべて止まるので、呼び出しごとの問い合わせは索引で絞れる形にする。
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_live ON messages (status, expires_at)");
-    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_pair ON messages (sender, recipient, created_at)");
+    // 2 者間の件数は依頼と info だけを数えるので、種類まで索引で絞る (たまった依頼にまとめて返信した後も、
+    // 結果の行を読まない)。種類を持たない前の索引は消す。
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_pair_kind ON messages (sender, recipient, kind, created_at)");
+    this.sql.exec("DROP INDEX IF EXISTS messages_pair");
     // 宛先ごとの未処理の一覧と件数は、ほかの宛先の行を読まないように宛先から絞る。
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_recipient_live ON messages (recipient, status, expires_at)");
     // 起こす必要があるかの確認と lease の見直しの時刻は、種類と lease の期限まで索引で絞る
@@ -515,8 +518,9 @@ export class RelayDO {
 
   // 起こす必要のある依頼か結果が 1 件でもあるか。件数は数えず、messages_wake で宛先、状態、種類、
   // lease の期限まで絞って最初の 1 行で止める。起こさない種類 (info) や lease 中のメッセージが
-  // たまっても、alarm と呼び出しのたびに読む行数は増えない。期限切れの行は、呼び出しのたびの
-  // prune が先に expired にするので、索引で絞った後に読み飛ばす行はほとんど出ない。
+  // たまっても、alarm と呼び出しのたびに読む行数は増えない。期限切れの行はふつう prune が先に
+  // expired にするが、alarm が /fire の応答を待つ間に期限が切れた行は残りうる。そうした行も
+  // expires_at の条件で除くので結果は正しく、読み飛ばす行はわずか。
   hasPending(agent, now) {
     const exists = (query, ...params) => this.sql.exec(query, ...params).toArray().length > 0;
     return (

@@ -1006,15 +1006,17 @@ test("the queries that run on every call use indexes instead of reading whole ta
   // 起こす必要があるかの確認と lease の見直しの時刻は、宛先、状態、種類、lease の期限まで索引で絞り、
   // 並べ替えない (起こさない種類や lease 中のメッセージがたまっても、読む行数が増えない)。
   const wake = [...ctx.storage.plans].filter(([q]) => q.includes("INDEXED BY messages_wake"));
-  assert.ok(wake.length >= 3);
+  // hasPending の 2 つ (未処理、lease 切れ) と、lease の期限の 2 つ (期限切れを除くか除かないか)。
+  assert.ok(wake.length >= 4);
   for (const [q, plan] of wake) {
+    assert.match(q, /LIMIT 1$/, q);
     assert.match(plan, /SEARCH messages USING (COVERING )?INDEX messages_wake \(recipient=\? AND status=\? AND kind=\?( AND lease_expires_at[<>]=?\?)?\)/, q);
     assert.doesNotMatch(plan, /TEMP B-TREE/, q);
   }
-  // 2 者間の件数は送り手、宛先、時刻の索引で絞る。
+  // 2 者間の件数は送り手、宛先、種類、時刻の索引で絞る (結果の行は読まない)。
   const pair = [...ctx.storage.plans].filter(([q]) => /WHERE sender = \? AND recipient = \?/.test(q));
   assert.ok(pair.length >= 1);
-  for (const [q, plan] of pair) assert.match(plan, /INDEX messages_pair \(sender=\? AND recipient=\? AND created_at>\?\)/, q);
+  for (const [q, plan] of pair) assert.match(plan, /INDEX messages_pair_kind \(sender=\? AND recipient=\? AND kind=\? AND created_at>\?\)/, q);
   // 書き出しの 2 つは新しい順に読んで件数で止まる (全行は読まない)。
   assert.ok([...ctx.storage.plans.keys()].some((q) => q.startsWith("SELECT * FROM messages WHERE created_at >= ?")));
 });
