@@ -34,7 +34,7 @@ const MESSAGE_ID = { type: "string", description: "A message_id from list_inbox 
 
 export function toolDefinitions(agents, self) {
   const others = agents.filter((a) => a !== self);
-  return [
+  const tools = [
     {
       name: "ack",
       title: "Finish a message without replying",
@@ -125,6 +125,8 @@ export function toolDefinitions(agents, self) {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
   ];
+  // 送り先がいないとき (AGENTS が自分だけ) は send を出さない。
+  return others.length > 0 ? tools : tools.filter((t) => t.name !== "send");
 }
 
 const TOOL_NAMES = ["ack", "claim", "list_inbox", "receipt", "reply_and_ack", "send"];

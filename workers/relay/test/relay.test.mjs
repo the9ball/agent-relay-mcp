@@ -271,6 +271,11 @@ test("keys identify the agent by path or Bearer; bad keys, missing config and ki
   res = await rpc(short.env, "tools/list", undefined, { key: "short" });
   assert.equal(res.status, 503);
 
+  // 送り先がいないときは send を出さない。
+  const solo = setup({ env: { AGENTS: "claude" } });
+  res = await rpc(solo.env, "tools/list");
+  assert.ok(!(await res.json()).result.tools.some((t) => t.name === "send"));
+
   // AGENTS にないエージェントのキーは使えない。
   const two = setup({ env: { AGENTS: "claude,dot" } });
   res = await rpc(two.env, "tools/list", undefined, { key: KEYS.muse });
@@ -426,6 +431,7 @@ test("input checks: recipient, kind, body size, idempotency key, message id, lim
   assert.equal(await err(env, "claude", "send", { ...base, body: "" }), "invalid_body");
   assert.equal(await err(env, "claude", "send", { ...base, body: "あ".repeat(Math.floor(LIMITS.maxBodyBytes / 3) + 1) }), "body_too_large");
   assert.equal(await err(env, "claude", "send", { ...base, idempotency_key: "has space" }), "invalid_idempotency_key");
+  assert.equal(await err(env, "claude", "send", { ...base, idempotency_key: "reply:m_000000000000000000000000" }), "invalid_idempotency_key");
   assert.equal(await err(env, "claude", "claim", { message_id: "m_nothex" }), "invalid_message_id");
   assert.equal(await err(env, "claude", "list_inbox", { limit: 0 }), "invalid_limit");
   assert.equal(await err(env, "claude", "receipt", {}), "invalid_arguments");
@@ -451,6 +457,9 @@ test("tool calls are limited per agent per minute; refused calls are not recorde
   const { env, clock } = setup();
   for (let i = 0; i < LIMITS.callsPerMinute; i++) await ok(env, "dot", "list_inbox");
   assert.equal(await err(env, "dot", "list_inbox"), "rate_limited");
+  // 断る呼び出し (定義にない引数、形の崩れた lease_token) も上限で止まり、記録を増やさない。
+  assert.equal(await err(env, "dot", "list_inbox", { bogus: 1 }), "rate_limited");
+  assert.equal(await err(env, "dot", "ack", { message_id: "m_000000000000000000000000", lease_token: "bad" }), "rate_limited");
   await ok(env, "claude", "list_inbox");
   const { body } = await exportAll(env);
   assert.equal(body.events.filter((e) => e.agent === "dot").length, LIMITS.callsPerMinute);
@@ -503,10 +512,16 @@ test("a request to an agent with a fire trigger wakes it once; claim stops the r
   assert.equal(fires.length, 1);
 
   clock.now += 30 * 1000;
+  const claimedAt = clock.now;
   await ok(env, "claude", "claim", { message_id: sent.message_id });
   clock.now = T0 + WAKE.ackTimeoutMs;
   await runAlarm();
-  // claim があったので「応答なし」に数えず、残り (w2) のためにすぐ送る。
+  // claim があったので「応答なし」に数えない。lease を持つ実行が作業中なので、まだ起こさない。
+  assert.equal(fires.length, 1);
+  assert.equal(await ctx.storage.getAlarm(), claimedAt + LIMITS.leaseMs);
+  // lease が切れても w2 が残っていれば起こす。
+  clock.now = claimedAt + LIMITS.leaseMs;
+  await runAlarm();
   assert.equal(fires.length, 2);
   const { body } = await exportAll(env);
   const w = body.wake.find((x) => x.agent === "claude");
@@ -593,6 +608,29 @@ test("fire responses: 429 waits, 4xx opens the breaker, network errors wait for 
   assert.equal(body.wake[0].last_status, "network_error");
 });
 
+test("no second wake while the woken run still holds a lease; the next check is at lease expiry", async () => {
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true });
+  const first = await sendRequest(env, "muse", "claude", "busy1");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  clock.now += 30 * 1000;
+  const c = await ok(env, "claude", "claim", { message_id: first.message_id });
+  // 作業中に次の依頼が届く。
+  await sendRequest(env, "dot", "claude", "busy2");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  assert.equal(await ctx.storage.getAlarm(), clock.now + LIMITS.leaseMs);
+  // 作業中の実行が次の依頼も取って終えれば、起こし直さない。
+  const inbox = await ok(env, "claude", "list_inbox");
+  const second = inbox.messages.find((m) => m.claimable);
+  const c2 = await ok(env, "claude", "claim", { message_id: second.message_id });
+  await ok(env, "claude", "reply_and_ack", { message_id: second.message_id, lease_token: c2.lease_token, body: "r2" });
+  await ok(env, "claude", "reply_and_ack", { message_id: first.message_id, lease_token: c.lease_token, body: "r1" });
+  clock.now += LIMITS.leaseMs;
+  await runAlarm();
+  assert.equal(fires.length, 1);
+});
+
 test("a request that arrives while a fire is in flight still gets an alarm", async () => {
   const s = setup({ wake: true, env: { WAKE_DOT_FIRE_URL: FIRE_URL.replace("trig_01", "trig_02"), WAKE_DOT_FIRE_TOKEN: "u".repeat(40) } });
   await sendRequest(s.env, "muse", "claude", "f1");
@@ -624,7 +662,8 @@ test("fires are capped per agent per hour; WAKE_DISABLED and a malformed Fire UR
     const from = i % 2 ? "muse" : "dot";
     const sent = await sendRequest(s.env, from, "claude", `cap${i}`);
     await s.runAlarm();
-    await ok(s.env, "claude", "claim", { message_id: sent.message_id });
+    const c = await ok(s.env, "claude", "claim", { message_id: sent.message_id });
+    await ok(s.env, "claude", "ack", { message_id: sent.message_id, lease_token: c.lease_token });
     s.clock.now += 1000;
   }
   assert.equal(s.fires.length, WAKE.perAgentPerHour);

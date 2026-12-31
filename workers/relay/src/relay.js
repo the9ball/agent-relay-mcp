@@ -286,6 +286,8 @@ export class RelayDO {
     if (typeof key !== "string" || !IDEMPOTENCY_KEY_RE.test(key)) {
       throw new RelayError("invalid_idempotency_key", "idempotency_key must match [A-Za-z0-9._:-]{1,128}");
     }
+    // reply: で始まるキーは、reply_and_ack が作る結果のために取っておく。
+    if (key.startsWith("reply:")) throw new RelayError("invalid_idempotency_key", "idempotency_key must not start with reply:");
 
     const existing = this.sql.exec("SELECT * FROM messages WHERE sender = ? AND idempotency_key = ?", agent, key).toArray()[0];
     if (existing) {
@@ -510,6 +512,15 @@ export class RelayDO {
     }
 
     if (this.pendingFor(agent, now) === 0) return null;
+    // 起こした実行がまだ lease を持って作業中なら、2 つ目の実行は起こさない。
+    // lease が切れる時刻に見直す (残りがあれば、その時に起こす)。
+    const busyUntil = this.sql
+      .exec("SELECT MIN(lease_expires_at) AS t FROM messages WHERE recipient = ? AND status = 'claimed' AND lease_expires_at > ?", agent, now)
+      .toArray()[0].t;
+    if (busyUntil !== null) {
+      this.schedule(busyUntil);
+      return null;
+    }
     if (now < nextFireAt) {
       this.schedule(nextFireAt);
       return null;
@@ -606,7 +617,7 @@ export class RelayDO {
         for (const agent of configuredAgents(this.env)) {
           const cfg = wakeConfig(this.env, agent);
           if (!cfg) continue;
-          const plan = this.planWake(agent, now);
+          const plan = this.planWake(agent, this.now());
           if (!plan) continue;
           const result = await this.fire(plan, cfg, fetchImpl);
           this.applyFireResult(plan, result, this.now());
@@ -669,6 +680,13 @@ export class RelayDO {
   // ---- Worker からの内部呼び出し ----
 
   async run(op, agent, args) {
+    // 上限を先に確かめる (断る呼び出しの記録で、記録の上限を押し流させないように)。
+    try {
+      this.checkRate(agent, this.now());
+    } catch (e) {
+      if (e instanceof RelayError) return this.fail(agent, op, {}, e);
+      throw e;
+    }
     // 引数は定義したものだけを受ける (from などで送信者を変えられると誤解させないように)。
     const allowed = TOOL_ARGS[op];
     if (!allowed) return this.fail(agent, op, {}, new RelayError("unknown_tool", "unknown tool"));
