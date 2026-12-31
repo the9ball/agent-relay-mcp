@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import worker, { RelayDO } from "../src/index.js";
 import * as entry from "../src/index.js";
 import { keyMatches, decodeHeaderValue, SUPPORTED_VERSIONS } from "../src/mcp.js";
-import { LIMITS, WAKE, parseRetryAfter } from "../src/relay.js";
+import { LIMITS, WAKE, parseRetryAfter, RETRY_AFTER_MAX_MS } from "../src/relay.js";
 
 // Durable Object の SQL ストレージと alarm を node:sqlite で模したもの。
 function fakeStorage() {
@@ -969,18 +969,49 @@ test("the queries that run on every call use indexes instead of reading whole ta
   const byRecipient = [...ctx.storage.plans].filter(([q]) => /^SELECT .* FROM messages WHERE recipient = \?/.test(q));
   assert.ok(byRecipient.length >= 3);
   for (const [q, plan] of byRecipient) assert.match(plan, /USING (COVERING )?INDEX \w+ \(recipient=\?/, q);
+  // 受信箱は状態ごとに seq 順の索引で読んで件数で止める。並べ替えるのは、件数で止めた後の結果だけ
+  // (未処理がたまっても、該当する行をすべて読んでから並べ替えることはしない)。
+  const inbox = [...ctx.storage.plans].filter(([q]) => q.includes("INDEXED BY messages_inbox"));
+  assert.ok(inbox.length >= 1);
+  for (const [q, plan] of inbox) {
+    assert.equal(plan.match(/SEARCH messages USING INDEX messages_inbox \(recipient=\? AND status=\?\)/g)?.length, 2, q);
+    assert.doesNotMatch(plan, /SEARCH messages [^|]*\| USE TEMP B-TREE/, q);
+  }
+  // 2 者間の件数は送り手、宛先、時刻の索引で絞る。
+  const pair = [...ctx.storage.plans].filter(([q]) => /WHERE sender = \? AND recipient = \?/.test(q));
+  assert.ok(pair.length >= 1);
+  for (const [q, plan] of pair) assert.match(plan, /INDEX messages_pair \(sender=\? AND recipient=\? AND created_at>\?\)/, q);
   // 書き出しの 2 つは新しい順に読んで件数で止まる (全行は読まない)。
   assert.ok([...ctx.storage.plans.keys()].some((q) => q.startsWith("SELECT * FROM messages WHERE created_at >= ?")));
 });
 
+test("list_inbox returns the oldest messages first across queued and claimed ones", async () => {
+  const { env } = setup();
+  const ids = [];
+  for (let i = 0; i < 4; i++) ids.push((await sendRequest(env, "muse", "claude", `o${i}`)).message_id);
+  // 2 つ目以外を claim して、claim 済みが件数の上限より多い状態にする。
+  for (const id of [ids[0], ids[2], ids[3]]) await ok(env, "claude", "claim", { message_id: id });
+  let r = await ok(env, "claude", "list_inbox", { limit: 1 });
+  assert.deepEqual(r.messages.map((m) => m.message_id), [ids[0]]);
+  r = await ok(env, "claude", "list_inbox", { limit: 3 });
+  assert.deepEqual(r.messages.map((m) => m.message_id), ids.slice(0, 3));
+  r = await ok(env, "claude", "list_inbox", {});
+  assert.deepEqual(r.messages.map((m) => m.message_id), ids);
+  // 未処理も件数の上限より多くして、いちばん古い未処理が先に来ることを確かめる。
+  for (let i = 4; i < 8; i++) ids.push((await sendRequest(env, "muse", "claude", `o${i}`)).message_id);
+  r = await ok(env, "claude", "list_inbox", { limit: 2 });
+  assert.deepEqual(r.messages.map((m) => m.message_id), ids.slice(0, 2));
+});
+
 test("a result wakes the agent that sent the request", async () => {
-  const { env, ctx, fires, runAlarm } = setup({ wake: true, env: WAKE_ALL });
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true, env: WAKE_ALL });
   const sent = await sendRequest(env, "muse", "claude", "r1");
   await runAlarm();
   assert.deepEqual(fires.map((f) => f.url), [FIRE_URL]);
   const c = await ok(env, "claude", "claim", { message_id: sent.message_id });
   await ok(env, "claude", "reply_and_ack", { message_id: sent.message_id, lease_token: c.lease_token, body: "result" });
-  assert.notEqual(await ctx.storage.getAlarm(), null);
+  // 結果を受けて、すぐに起こす予定を立てる (lease の見直しの時刻ではなく、今)。
+  assert.equal(await ctx.storage.getAlarm(), clock.now);
   await runAlarm();
   assert.deepEqual(fires.map((f) => f.url), [FIRE_URL, FIRE_URL_MUSE]);
   assert.equal(new Headers(fires[1].init.headers).get("authorization"), `Bearer ${"v".repeat(40)}`);
@@ -1033,6 +1064,11 @@ test("Retry-After is read as seconds or as an HTTP date", async () => {
   assert.equal(parseRetryAfter("0", now), null);
   assert.equal(parseRetryAfter("soon", now), null);
   assert.equal(parseRetryAfter(null, now), null);
+  // 負の数と小数は日時として読まず、極端な値は 24 時間で頭打ちにする。
+  assert.equal(parseRetryAfter("-3600", now), null);
+  assert.equal(parseRetryAfter("9999.5", now), null);
+  assert.equal(parseRetryAfter("9999999999999", now), RETRY_AFTER_MAX_MS);
+  assert.equal(parseRetryAfter(new Date(now + 3 * RETRY_AFTER_MAX_MS).toUTCString(), now), RETRY_AFTER_MAX_MS);
 
   const { env, clock, ctx, fires, fireResponses, runAlarm } = setup({ wake: true });
   fireResponses.push(new Response("slow down", { status: 429, headers: { "retry-after": new Date(T0 + 10 * 60 * 1000).toUTCString() } }));

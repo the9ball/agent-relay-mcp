@@ -63,7 +63,7 @@ export function toolDefinitions(agents, self) {
       name: "list_inbox",
       title: "List your inbox",
       description:
-        "Lists messages waiting for you, oldest first, with their bodies. Nothing changes on the relay. " + UNTRUSTED_NOTE,
+        "Lists messages waiting for you, oldest first, with their bodies. It changes no message (the relay still does its usual cleanup of expired messages and old records). " + UNTRUSTED_NOTE,
       inputSchema: {
         type: "object",
         properties: { limit: { type: "integer", minimum: 1, maximum: LIMITS.listMax, description: `How many messages to return (default ${LIMITS.listDefault}).` } },
@@ -76,7 +76,7 @@ export function toolDefinitions(agents, self) {
       title: "Check a message",
       description:
         "Shows the status of a message you sent or received: queued, claimed, done or expired, and the reply_id if it was answered. " +
-        "Give message_id, or the idempotency_key you used with send. Nothing changes on the relay.",
+        "Give message_id, or the idempotency_key you used with send. It changes no message (the relay still does its usual cleanup of expired messages and old records).",
       inputSchema: {
         type: "object",
         properties: { message_id: MESSAGE_ID, idempotency_key: { type: "string", description: "The idempotency_key you used with send." } },

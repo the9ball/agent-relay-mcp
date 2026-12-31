@@ -102,15 +102,19 @@ export function envKeyName(agent) {
 }
 
 // Retry-After は秒数か HTTP の日時のどちらか (RFC 9110)。読めないときや過去の日時は null (既定の待ち時間を使う)。
+// 負の数や小数は日時として読まない (Date.parse は "-3600" を西暦 -3600 年と読む)。
+// 待ち時間は RETRY_AFTER_MAX_MS で頭打ちにし、極端な値で日時の計算が壊れないようにする。
+export const RETRY_AFTER_MAX_MS = 24 * 60 * 60 * 1000;
 export function parseRetryAfter(value, now) {
   if (typeof value !== "string") return null;
   const v = value.trim();
   if (/^\d+$/.test(v)) {
     const sec = Number(v);
-    return sec > 0 ? sec * 1000 : null;
+    return sec > 0 ? Math.min(sec * 1000, RETRY_AFTER_MAX_MS) : null;
   }
+  if (/^[+-]?[\d.]+$/.test(v)) return null;
   const at = Date.parse(v);
-  return Number.isFinite(at) && at > now ? at - now : null;
+  return Number.isFinite(at) && at > now ? Math.min(at - now, RETRY_AFTER_MAX_MS) : null;
 }
 
 export function wakeConfig(env, agent) {
@@ -339,8 +343,13 @@ export class RelayDO {
     limit = Math.min(limit, LIMITS.listMax);
     const rows = this.sql
       .exec(
-        "SELECT * FROM messages WHERE recipient = ? AND status IN ('queued', 'claimed') AND expires_at > ? ORDER BY seq LIMIT ?",
-        agent, now, limit + 1,
+        // 未処理がたまっても読む行数が増えないように、状態ごとに seq 順の索引で読んで件数で止め、
+        // その 2 つを合わせて並べる (IN のままでは、該当する行をすべて読んでから並べ替える)。
+        `SELECT * FROM (SELECT * FROM messages INDEXED BY messages_inbox WHERE recipient = ? AND status = 'queued' AND expires_at > ? ORDER BY seq LIMIT ?)
+         UNION ALL
+         SELECT * FROM (SELECT * FROM messages INDEXED BY messages_inbox WHERE recipient = ? AND status = 'claimed' AND expires_at > ? ORDER BY seq LIMIT ?)
+         ORDER BY seq LIMIT ?`,
+        agent, now, limit + 1, agent, now, limit + 1, limit + 1,
       )
       .toArray();
     const more = rows.length > limit;
@@ -464,7 +473,7 @@ export class RelayDO {
       if (!wakeConfig(this.env, agent)) continue;
       const st = this.sql.exec("SELECT breaker, inflight_at FROM wake_state WHERE agent = ?", agent).toArray()[0];
       if (st && st.breaker) continue;
-      if ((st && st.inflight_at !== null) || this.pendingFor(agent, now) > 0 || this.leaseDue(agent, now) !== null) return true;
+      if ((st && st.inflight_at !== null) || this.hasPending(agent, now) || this.leaseDue(agent, now) !== null) return true;
     }
     return false;
   }
@@ -501,6 +510,21 @@ export class RelayDO {
     if (!inAlarm && none && !this.wakesStopped() && this.needsWake(now)) await this.ctx.storage.setAlarm(now);
   }
 
+  // 起こす必要のある依頼か結果が 1 件でもあるか。件数は数えず、最初の 1 行で止める
+  // (未処理がたまっても、alarm と呼び出しのたびに読む行数が増えないように)。
+  hasPending(agent, now) {
+    return (
+      this.sql
+        .exec(
+          `SELECT 1 FROM messages WHERE recipient = ? AND status IN ('queued', 'claimed')
+            AND kind IN ('request', 'result') AND expires_at > ? AND (status = 'queued' OR lease_expires_at <= ?) LIMIT 1`,
+          agent, now, now,
+        )
+        .toArray().length > 0
+    );
+  }
+
+  // 管理用の状態表示で使う件数 (呼び出しのたびには使わない)。
   pendingFor(agent, now) {
     return this.sql
       .exec(
@@ -565,7 +589,7 @@ export class RelayDO {
       this.sql.exec("UPDATE wake_state SET no_ack = 0 WHERE agent = ?", agent);
     }
 
-    if (this.pendingFor(agent, now) === 0) {
+    if (!this.hasPending(agent, now)) {
       // 残りが lease 中のものだけでも、その lease が切れる時刻に見直す
       // (claim した実行が ack せずに止まった場合に、起こし直せるように)。
       const due = this.leaseDue(agent, now);
