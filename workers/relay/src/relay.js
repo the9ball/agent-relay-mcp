@@ -546,16 +546,21 @@ export class RelayDO {
 
   // まだ有効な lease で処理中の依頼と結果のうち、lease がいちばん早く切れる時刻。
   // 処理中の実行が終えずに止まったら、この時刻に見直して起こし直す。
-  // 種類ごとに messages_wake を lease の期限の順に読んで最初の 1 行で止め、小さいほうを取る
-  // (MIN や種類の IN のままでは、lease 中の行をすべて読む)。
   leaseDue(agent, now) {
+    return this.earliestLease(agent, now, WAKE_KINDS, true);
+  }
+
+  // 宛先の claim 済みメッセージのうち、lease がまだ切れていないものの中で、いちばん早い lease の期限
+  // (なければ null)。種類ごとに messages_wake を lease の期限の順に読んで最初の 1 行で止め、小さいほうを取る
+  // (MIN や種類の IN のままでは、lease 中の行をすべて読む)。liveOnly なら、期限切れのメッセージを除く。
+  earliestLease(agent, now, kinds, liveOnly) {
     let due = null;
-    for (const kind of ["request", "result"]) {
+    for (const kind of kinds) {
       const row = this.sql
         .exec(
           `SELECT lease_expires_at AS t FROM messages INDEXED BY messages_wake WHERE recipient = ? AND status = 'claimed'
-            AND kind = ? AND lease_expires_at > ? AND expires_at > ? ORDER BY lease_expires_at LIMIT 1`,
-          agent, kind, now, now,
+            AND kind = ? AND lease_expires_at > ?${liveOnly ? " AND expires_at > ?" : ""} ORDER BY lease_expires_at LIMIT 1`,
+          ...(liveOnly ? [agent, kind, now, now] : [agent, kind, now]),
         )
         .toArray()[0];
       if (row && (due === null || row.t < due)) due = row.t;
@@ -614,9 +619,7 @@ export class RelayDO {
     }
     // 起こした実行がまだ lease を持って作業中なら、2 つ目の実行は起こさない。
     // lease が切れる時刻に見直す (残りがあれば、その時に起こす)。
-    const busyUntil = this.sql
-      .exec("SELECT MIN(lease_expires_at) AS t FROM messages WHERE recipient = ? AND status = 'claimed' AND lease_expires_at > ?", agent, now)
-      .toArray()[0].t;
+    const busyUntil = this.earliestLease(agent, now, [...new Set([...WAKE_KINDS, ...SEND_KINDS])], false);
     if (busyUntil !== null) {
       this.schedule(busyUntil);
       return null;

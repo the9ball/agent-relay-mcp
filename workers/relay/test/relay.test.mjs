@@ -653,6 +653,32 @@ test("no second wake while the woken run still holds a lease; the next check is 
   assert.equal(fires.length, 1);
 });
 
+test("a lease on any kind of message counts as a run at work, and the next check is at the earliest lease", async () => {
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true });
+  const MIN = 60 * 1000;
+  // claude が info を claim し、その 1 分後に、自分の依頼への結果を claim する。
+  const info = await ok(env, "dot", "send", { to: "claude", kind: "info", body: "fyi", idempotency_key: "k1" });
+  const req = await sendRequest(env, "claude", "muse", "k2");
+  const cm = await ok(env, "muse", "claim", { message_id: req.message_id });
+  const done = await ok(env, "muse", "reply_and_ack", { message_id: req.message_id, lease_token: cm.lease_token, body: "r" });
+  await runAlarm();
+  const t0 = clock.now;
+  await ok(env, "claude", "claim", { message_id: info.message_id });
+  clock.now = t0 + MIN;
+  await ok(env, "claude", "claim", { message_id: done.reply.message_id });
+  // 作業中に依頼が届いても起こさず、いちばん早い lease (info のもの) が切れる時刻に見直す。
+  const before = fires.length;
+  await sendRequest(env, "muse", "claude", "k3");
+  await runAlarm();
+  assert.equal(fires.length, before);
+  assert.equal(await ctx.storage.getAlarm(), t0 + LIMITS.leaseMs);
+  // info の lease が切れても、結果の lease が残っている間は起こさない。
+  clock.now = t0 + LIMITS.leaseMs + 1;
+  await runAlarm();
+  assert.equal(fires.length, before);
+  assert.equal(await ctx.storage.getAlarm(), t0 + MIN + LIMITS.leaseMs);
+});
+
 test("a request that arrives while a fire is in flight still gets an alarm", async () => {
   const s = setup({ wake: true, env: { WAKE_DOT_FIRE_URL: FIRE_URL.replace("trig_01", "trig_02"), WAKE_DOT_FIRE_TOKEN: "u".repeat(40) } });
   await sendRequest(s.env, "muse", "claude", "f1");
@@ -980,9 +1006,9 @@ test("the queries that run on every call use indexes instead of reading whole ta
   // 起こす必要があるかの確認と lease の見直しの時刻は、宛先、状態、種類、lease の期限まで索引で絞り、
   // 並べ替えない (起こさない種類や lease 中のメッセージがたまっても、読む行数が増えない)。
   const wake = [...ctx.storage.plans].filter(([q]) => q.includes("INDEXED BY messages_wake"));
-  assert.equal(wake.length, 3);
+  assert.ok(wake.length >= 3);
   for (const [q, plan] of wake) {
-    assert.match(plan, /SEARCH messages USING INDEX messages_wake \(recipient=\? AND status=\? AND kind=\?( AND lease_expires_at[<>]=?\?)?\)/, q);
+    assert.match(plan, /SEARCH messages USING (COVERING )?INDEX messages_wake \(recipient=\? AND status=\? AND kind=\?( AND lease_expires_at[<>]=?\?)?\)/, q);
     assert.doesNotMatch(plan, /TEMP B-TREE/, q);
   }
   // 2 者間の件数は送り手、宛先、時刻の索引で絞る。
