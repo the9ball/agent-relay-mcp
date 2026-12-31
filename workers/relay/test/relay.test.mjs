@@ -1,16 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import worker, { RelayDO, keyMatches, decodeHeaderValue, SUPPORTED_VERSIONS } from "../src/index.js";
-import { LIMITS, WAKE } from "../src/relay.js";
+import worker, { RelayDO } from "../src/index.js";
+import * as entry from "../src/index.js";
+import { keyMatches, decodeHeaderValue, SUPPORTED_VERSIONS } from "../src/mcp.js";
+import { LIMITS, WAKE, parseRetryAfter } from "../src/relay.js";
 
 // Durable Object の SQL ストレージと alarm を node:sqlite で模したもの。
 function fakeStorage() {
   const db = new DatabaseSync(":memory:");
   let alarm = null;
+  // 問い合わせごとの実行計画 (索引を使うかを確かめるため)。
+  const plans = new Map();
   return {
+    plans,
     sql: {
       exec(query, ...params) {
+        if (!/^\s*(CREATE|BEGIN|COMMIT|ROLLBACK)\b/i.test(query)) {
+          const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...params).map((r) => r.detail).join(" | ");
+          plans.set(query.replace(/\s+/g, " ").trim(), plan);
+        }
         const rows = db.prepare(query).all(...params);
         return { toArray: () => rows };
       },
@@ -41,6 +50,12 @@ function fakeStorage() {
 const KEYS = { claude: "c".repeat(40), dot: "d".repeat(40), muse: "m".repeat(40) };
 const ADMIN = "a".repeat(40);
 const FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/trig_01ABCDEFGHJKLMNOP/fire";
+const FIRE_URL_DOT = "https://api.anthropic.com/v1/claude_code/routines/trig_01DOTDOTDOTDOTDOT/fire";
+const FIRE_URL_MUSE = "https://api.anthropic.com/v1/claude_code/routines/trig_01MUSEMUSEMUSEMUSE/fire";
+const WAKE_ALL = {
+  WAKE_DOT_FIRE_URL: FIRE_URL_DOT, WAKE_DOT_FIRE_TOKEN: "u".repeat(40),
+  WAKE_MUSE_FIRE_URL: FIRE_URL_MUSE, WAKE_MUSE_FIRE_TOKEN: "v".repeat(40),
+};
 const T0 = 1_800_000_000_000;
 
 function setup({ env: extra = {}, wake = false } = {}) {
@@ -63,14 +78,19 @@ function setup({ env: extra = {}, wake = false } = {}) {
     ...(wake ? { WAKE_CLAUDE_FIRE_URL: FIRE_URL, WAKE_CLAUDE_FIRE_TOKEN: "t".repeat(40) } : {}),
     ...extra,
   };
-  doInstance = new RelayDO(ctx, env);
-  doInstance.now = () => clock.now;
-  doInstance.fetchImpl = async (url, init) => {
-    fires.push({ url, init, at: clock.now });
-    const next = fireResponses.shift();
-    if (next instanceof Error) throw next;
-    return next ?? new Response(JSON.stringify({ type: "routine_fire", claude_code_session_id: "session_01TEST" }), { status: 200 });
+  // Durable Object が作り直されたときと同じく、同じ保存領域で新しいインスタンスを作る。
+  const recreate = () => {
+    doInstance = new RelayDO(ctx, env);
+    doInstance.now = () => clock.now;
+    doInstance.fetchImpl = async (url, init) => {
+      fires.push({ url, init, at: clock.now });
+      const next = fireResponses.shift();
+      if (next instanceof Error) throw next;
+      return next ?? new Response(JSON.stringify({ type: "routine_fire", claude_code_session_id: "session_01TEST" }), { status: 200 });
+    };
+    return doInstance;
   };
+  recreate();
   // Durable Object と同じく、alarm を動かす時に予定を消す。
   const runAlarm = async () => {
     const at = await ctx.storage.getAlarm();
@@ -78,7 +98,7 @@ function setup({ env: extra = {}, wake = false } = {}) {
     await doInstance.alarm();
     return at;
   };
-  return { env, clock, doInstance, ctx, fires, fireResponses, runAlarm };
+  return { env, clock, get doInstance() { return doInstance; }, ctx, fires, fireResponses, runAlarm, recreate };
 }
 
 let nextId = 1;
@@ -917,4 +937,117 @@ test("the only request claimed and then abandoned is woken again when its lease 
   clock2.now = leaseEnd2;
   await runAlarm2();
   assert.equal(fires2.length, 1);
+});
+
+test("the entrypoint exports only the Durable Object class and the handler (workerd refuses other values)", () => {
+  for (const [name, value] of Object.entries(entry)) {
+    if (name === "default") {
+      assert.equal(typeof value.fetch, "function");
+    } else {
+      assert.equal(typeof value, "function", `${name} must be a class or function`);
+    }
+  }
+  assert.deepEqual(Object.keys(entry).sort(), ["RelayDO", "default"]);
+});
+
+test("the queries that run on every call use indexes instead of reading whole tables", async () => {
+  const { env, clock, ctx, runAlarm } = setup({ wake: true });
+  const sent = await sendRequest(env, "muse", "claude", "p1");
+  await runAlarm();
+  await ok(env, "claude", "list_inbox", {});
+  const c = await ok(env, "claude", "claim", { message_id: sent.message_id });
+  await ok(env, "claude", "reply_and_ack", { message_id: sent.message_id, lease_token: c.lease_token, body: "done" });
+  await ok(env, "muse", "receipt", { message_id: sent.message_id });
+  await ok(env, "dot", "send", { to: "muse", kind: "info", body: "fyi", idempotency_key: "p2" });
+  clock.now += LIMITS.retentionMs;
+  await ok(env, "muse", "list_inbox", {});
+  await runAlarm();
+  await exportAll(env);
+  const scans = [...ctx.storage.plans].filter(([q, plan]) => /\bSCAN (messages|events|wake_state)\b/.test(plan) && !/ORDER BY \w+ DESC LIMIT \?$/.test(q));
+  assert.deepEqual(scans, []);
+  // 書き出しの 2 つは新しい順に読んで件数で止まる (全行は読まない)。
+  assert.ok([...ctx.storage.plans.keys()].some((q) => q.startsWith("SELECT * FROM messages WHERE created_at >= ?")));
+});
+
+test("a result wakes the agent that sent the request", async () => {
+  const { env, ctx, fires, runAlarm } = setup({ wake: true, env: WAKE_ALL });
+  const sent = await sendRequest(env, "muse", "claude", "r1");
+  await runAlarm();
+  assert.deepEqual(fires.map((f) => f.url), [FIRE_URL]);
+  const c = await ok(env, "claude", "claim", { message_id: sent.message_id });
+  await ok(env, "claude", "reply_and_ack", { message_id: sent.message_id, lease_token: c.lease_token, body: "result" });
+  assert.notEqual(await ctx.storage.getAlarm(), null);
+  await runAlarm();
+  assert.deepEqual(fires.map((f) => f.url), [FIRE_URL, FIRE_URL_MUSE]);
+  assert.equal(new Headers(fires[1].init.headers).get("authorization"), `Bearer ${"v".repeat(40)}`);
+});
+
+test("fires are capped at 20 per hour across all agents", async () => {
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true, env: WAKE_ALL });
+  const agents = ["claude", "dot", "muse"];
+  for (let i = 0; i <= WAKE.totalPerHour; i++) {
+    const to = agents[i % 3];
+    const from = agents[(i + 1) % 3];
+    const sent = await sendRequest(env, from, to, `t${i}`);
+    await runAlarm();
+    const c = await ok(env, to, "claim", { message_id: sent.message_id });
+    await ok(env, to, "ack", { message_id: sent.message_id, lease_token: c.lease_token });
+    clock.now += 1000;
+  }
+  assert.equal(fires.length, WAKE.totalPerHour);
+  // 各宛先は 1 時間 10 回の上限に届いていない。止めたのは全体の上限。
+  for (const a of agents) assert.ok(fires.filter((f) => f.url === { claude: FIRE_URL, dot: FIRE_URL_DOT, muse: FIRE_URL_MUSE }[a]).length < WAKE.perAgentPerHour);
+  assert.equal(await ctx.storage.getAlarm(), fires[0].at + 60 * 60 * 1000 + 1000);
+});
+
+test("reply_and_ack writes nothing when its second step fails, and a retry succeeds", async () => {
+  const s = setup();
+  const sent = await sendRequest(s.env, "muse", "claude", "x1");
+  const c = await ok(s.env, "claude", "claim", { message_id: sent.message_id });
+  const exec = s.ctx.storage.sql.exec;
+  s.ctx.storage.sql.exec = function (query, ...params) {
+    if (/^UPDATE messages SET status = 'done', done_at = \?, reply_id = \?/.test(query)) throw new Error("injected failure");
+    return exec.call(this, query, ...params);
+  };
+  const res = await rpc(s.env, "tools/call", { name: "reply_and_ack", arguments: { message_id: sent.message_id, lease_token: c.lease_token, body: "r" } });
+  assert.equal((await res.json()).error.code, -32603);
+  s.ctx.storage.sql.exec = exec;
+  let { body } = await exportAll(s.env);
+  assert.equal(body.messages.filter((m) => m.kind === "result").length, 0);
+  assert.equal(body.messages.find((m) => m.message_id === sent.message_id).status, "claimed");
+  const out = await ok(s.env, "claude", "reply_and_ack", { message_id: sent.message_id, lease_token: c.lease_token, body: "r" });
+  assert.equal(out.duplicate, false);
+  ({ body } = await exportAll(s.env));
+  assert.equal(body.messages.filter((m) => m.kind === "result").length, 1);
+});
+
+test("Retry-After is read as seconds or as an HTTP date", async () => {
+  const now = Date.UTC(2027, 0, 1, 0, 0, 0);
+  assert.equal(parseRetryAfter("120", now), 120 * 1000);
+  assert.equal(parseRetryAfter(new Date(now + 90 * 1000).toUTCString(), now), 90 * 1000);
+  assert.equal(parseRetryAfter(new Date(now - 1000).toUTCString(), now), null);
+  assert.equal(parseRetryAfter("0", now), null);
+  assert.equal(parseRetryAfter("soon", now), null);
+  assert.equal(parseRetryAfter(null, now), null);
+
+  const { env, clock, ctx, fires, fireResponses, runAlarm } = setup({ wake: true });
+  fireResponses.push(new Response("slow down", { status: 429, headers: { "retry-after": new Date(T0 + 10 * 60 * 1000).toUTCString() } }));
+  await sendRequest(env, "muse", "claude", "ra1");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  assert.equal(await ctx.storage.getAlarm(), T0 + 10 * 60 * 1000);
+  clock.now = T0 + 10 * 60 * 1000;
+  await runAlarm();
+  assert.equal(fires.length, 2);
+});
+
+test("a Durable Object recreated without its alarm restores it on the next call", async () => {
+  const s = setup({ wake: true });
+  await sendRequest(s.env, "muse", "claude", "rc1");
+  await s.ctx.storage.deleteAlarm();
+  s.recreate();
+  await ok(s.env, "dot", "list_inbox", {});
+  assert.equal(await s.ctx.storage.getAlarm(), T0);
+  await s.runAlarm();
+  assert.equal(s.fires.length, 1);
 });

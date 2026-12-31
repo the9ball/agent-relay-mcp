@@ -72,10 +72,58 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks git --redact .
 
+  # npm test runs on Node, which does not catch what workerd refuses at startup
+  # (for example, a constant exported from the entrypoint). Boot the relay in workerd
+  # through `wrangler dev` (local only, no Cloudflare account) and require /healthz to answer.
+  workerd-boot:
+    name: workerd-boot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install wrangler (pinned) outside the repository
+        env:
+          WRANGLER_VERSION: "4.177.0"
+        run: |
+          mkdir -p "$RUNNER_TEMP/wrangler"
+          cd "$RUNNER_TEMP/wrangler"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "wrangler@${WRANGLER_VERSION}"
+
+      - name: Boot workers/relay and check /healthz
+        working-directory: workers/relay
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          "$RUNNER_TEMP/wrangler/node_modules/.bin/wrangler" dev --port 8787 --ip 127.0.0.1 \
+            --show-interactive-dev-session=false > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
+          pid=$!
+          code=000
+          for _ in $(seq 1 90); do
+            code=$(curl -s -o "$RUNNER_TEMP/healthz.json" -w '%{http_code}' http://127.0.0.1:8787/healthz || true)
+            [ "$code" = 200 ] && break
+            sleep 1
+          done
+          kill "$pid" 2> /dev/null || true
+          if [ "$code" != 200 ] || [ "$(cat "$RUNNER_TEMP/healthz.json")" != '{"ok":true}' ]; then
+            echo "workers/relay did not answer /healthz in workerd (last status: $code)" >&2
+            cat "$RUNNER_TEMP/wrangler-dev.log" >&2
+            exit 1
+          fi
+          echo "/healthz answered 200 {\"ok\":true} in workerd"
+
   # Keep a stable required check; every dependency must explicitly succeed.
   ci-required:
     if: ${{ always() }}
-    needs: [check]
+    needs: [check, workerd-boot]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

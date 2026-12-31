@@ -26,7 +26,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | MCP | Streamable HTTP、応答は JSON だけ。版は `2026-07-28`（`initialize` のない形）と、`initialize` で始める `2025-11-25` / `2025-06-18` / `2025-03-26` |
 | 接続 | `https://agent-relay.<サブドメイン>.workers.dev/mcp/<キー>`、または `/mcp` と `Authorization: Bearer <キー>` |
 | 認証 | エージェントごとのキー（シークレット `RELAY_KEY_<名前>`）。送信者はキーで決まり、引数では変えられない |
-| 書き出し | `GET /export/<管理キー>`（または Bearer）。直近のメッセージ、記録、起こし方の状態を JSON で返す。読むだけ |
+| 書き出し | `GET /export/<管理キー>`（または Bearer）。直近のメッセージ、記録、起こし方の状態を JSON で返す。メッセージの中身は変えない（期限切れの整理と、保存期間を過ぎた行の削除は行う） |
 | ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効 |
 
 ### ツール
@@ -56,7 +56,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 - `/fire` の本文には、届いたことと `list_inbox` で読むことだけを書き、メッセージの本文は入れない。
 - 起こしてから 5 分以内に `claim`、`ack`、`reply_and_ack` のどれもなければ、1 分、2 分と間を空けて起こし直す。3 回続けて応答がなければ、その宛先の起こし方を止める（`/export` の `wake[].breaker` が `no_ack`）。
-- `/fire` が 4xx（429 を除く）を返したら、URL かトークンの誤りとみなして止める（`fire_http_<番号>`）。429 は `Retry-After`（なければ 1 時間）まで待つ。応答が分からない失敗（通信エラーなど）では、すぐには送り直さず、期限まで待つ。
+- `/fire` が 4xx（429 を除く）を返したら、URL かトークンの誤りとみなして止める（`fire_http_<番号>`）。429 は `Retry-After`（秒数か日時。なければ 1 時間）まで待つ。429 が続いても起こし方は止めず、上の回数の上限の範囲で、待っては送り直す。応答が分からない失敗（通信エラーなど）では、すぐには送り直さず、期限まで待つ。
 - `/fire` の転送（3xx）は追わず、URL の誤りとして止める（`fire_http_<番号>`）。
 - 予定（alarm）の設定が失われても、起こすべきメッセージが残っていれば、次に成功したツールの呼び出しで予定を立て直す。
 - 起こした実行が lease を持って作業している間は、次の依頼が届いても 2 つ目の実行を起こさない。lease が切れる時刻（最長 15 分後）に見直し、残りがあればその時に起こす。残りがすべて lease 中でも、claim した実行が終えずに止まったときのために、lease が切れる時刻に見直す。
@@ -93,9 +93,9 @@ routine の saved prompt には、少なくとも次を書く。
    npx wrangler secret put RELAY_ADMIN_KEY
    ```
 
-3. Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
+3. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
 4. 各サービスにコネクタ（`/mcp/<そのエージェントのキー>`）を登録し、`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
-5. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、受け取った routine が範囲外の操作を何もしないことを確かめる。
+5. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
 
 キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
 
@@ -106,6 +106,7 @@ routine の saved prompt には、少なくとも次を書く。
 - キーが保証するのは送信者が誰かであって、その依頼をユーザーが認めたかではない。受け取る routine は、元のユーザーの委任と許された作業、操作、開示先に照らして判断し、本文で権限を広げない。
 - `2026-07-28` の要求は、`_meta` の `io.modelcontextprotocol/protocolVersion` と `io.modelcontextprotocol/clientCapabilities` がなければ 400 と `-32602` で断る。`ping` はこの版で廃止されたので、`-32601` を返す。`initialize` で始める版でも、`initialize` を経ない `tools/call` を受ける（状態を持たない作り）。
 - `/export` には本文が入るので、管理キーは各エージェントに渡さない。
+- 呼び出しのたびに走る問い合わせは索引で絞り、表の全行を読まない。Durable Object は読んだ行の数で課金され、Free プランの上限（1 日 500 万行）を超えると、00:00 UTC まで同じアカウントの SQLite の Durable Object がすべて動かなくなるため。`/export` は新しい順に読み、500 件で止める。
 - 未実装: 起こし方が止まったときの人への通知、Dot の MCP Events、OAuth。
 
 ## 開発
@@ -117,4 +118,4 @@ cd workers/relay
 npm test
 ```
 
-CI は構文チェック、テスト、gitleaks による秘密情報の検査を行う。
+CI は構文チェック、テスト、gitleaks による秘密情報の検査に加えて、`wrangler dev`（版を固定し、リポジトリの外に入れる）で `workers/relay` を workerd で起動し、`/healthz` が答えることを確かめる。Workers は、エントリーポイント（`src/index.js`）が関数、クラス、ハンドラー以外を export すると起動しないので、定数やほかの関数は `src/mcp.js` と `src/relay.js` に置く。

@@ -101,6 +101,18 @@ export function envKeyName(agent) {
   return agent.toUpperCase().replace(/-/g, "_");
 }
 
+// Retry-After は秒数か HTTP の日時のどちらか (RFC 9110)。読めないときや過去の日時は null (既定の待ち時間を使う)。
+export function parseRetryAfter(value, now) {
+  if (typeof value !== "string") return null;
+  const v = value.trim();
+  if (/^\d+$/.test(v)) {
+    const sec = Number(v);
+    return sec > 0 ? sec * 1000 : null;
+  }
+  const at = Date.parse(v);
+  return Number.isFinite(at) && at > now ? at - now : null;
+}
+
 export function wakeConfig(env, agent) {
   const name = envKeyName(agent);
   const url = env[`WAKE_${name}_FIRE_URL`];
@@ -147,6 +159,11 @@ export class RelayDO {
     )`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_inbox ON messages (recipient, status, seq)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_created ON messages (created_at)");
+    // 呼び出しのたびに走る期限切れの更新と、2 者間の件数を数える問い合わせが、表の全行を読まないための索引。
+    // Durable Object は読んだ行の数で課金され、Free プランの上限を超えるとアカウントの SQLite の
+    // Durable Object がすべて止まるので、呼び出しごとの問い合わせは索引で絞れる形にする。
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_live ON messages (status, expires_at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_pair ON messages (sender, recipient, created_at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY,
       at INTEGER NOT NULL,
@@ -159,6 +176,7 @@ export class RelayDO {
     )`);
     this.sql.exec("CREATE INDEX IF NOT EXISTS events_agent_at ON events (agent, at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS events_action_at ON events (action, at)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS events_at ON events (at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS wake_state (
       agent TEXT PRIMARY KEY,
       gen INTEGER NOT NULL DEFAULT 0,
@@ -297,9 +315,10 @@ export class RelayDO {
 
     const sent = this.sql
       .exec(
-        `SELECT COUNT(*) AS n FROM messages WHERE kind IN ('request', 'info') AND created_at > ?
-          AND ((sender = ? AND recipient = ?) OR (sender = ? AND recipient = ?))`,
-        now - HOUR, agent, to, to, agent,
+        `SELECT
+            (SELECT COUNT(*) FROM messages WHERE sender = ? AND recipient = ? AND created_at > ? AND kind IN ('request', 'info'))
+          + (SELECT COUNT(*) FROM messages WHERE sender = ? AND recipient = ? AND created_at > ? AND kind IN ('request', 'info')) AS n`,
+        agent, to, now - HOUR, to, agent, now - HOUR,
       )
       .toArray()[0].n;
     if (sent >= LIMITS.pairSendsPerHour) {
@@ -483,8 +502,8 @@ export class RelayDO {
   pendingFor(agent, now) {
     return this.sql
       .exec(
-        `SELECT COUNT(*) AS n FROM messages WHERE recipient = ? AND kind IN ('request', 'result') AND expires_at > ?
-          AND (status = 'queued' OR (status = 'claimed' AND lease_expires_at <= ?))`,
+        `SELECT COUNT(*) AS n FROM messages WHERE recipient = ? AND status IN ('queued', 'claimed')
+          AND kind IN ('request', 'result') AND expires_at > ? AND (status = 'queued' OR lease_expires_at <= ?)`,
         agent, now, now,
       )
       .toArray()[0].n;
@@ -614,8 +633,7 @@ export class RelayDO {
     }
     // 転送は追わない (Fire URL のほかに送らない)。設定の誤りとして止める。
     if (res.status >= 300 && res.status < 400) return { kind: "permanent", status: res.status };
-    const retryAfter = Number(res.headers.get("retry-after"));
-    if (res.status === 429) return { kind: "rate_limited", status: 429, retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : null };
+    if (res.status === 429) return { kind: "rate_limited", status: 429, retryAfterMs: parseRetryAfter(res.headers.get("retry-after"), this.now()) };
     if (res.status >= 400 && res.status < 500) return { kind: "permanent", status: res.status };
     return { kind: "unknown", status: res.status };
   }
