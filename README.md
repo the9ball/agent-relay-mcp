@@ -21,7 +21,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 | 項目 | 内容 |
 |---|---|
-| Worker 名 | `agent-relay`（独自ドメイン `agent-relay.the9ball.net` で公開。workers.dev は確かめて登録し直すまで残す） |
+| Worker 名 | `agent-relay`（独自ドメイン `agent-relay.the9ball.net` で公開。workers.dev は準備の手順 6 で閉じるまで残す） |
 | 状態 | SQLite の Durable Object 1 個（`RelayDO`）。メッセージ、記録、起こし方の状態を持つ |
 | MCP | Streamable HTTP、応答は JSON だけ。版は `2026-07-28`（`initialize` のない形）と、`initialize` で始める `2025-11-25` / `2025-06-18` / `2025-03-26` |
 | 接続 | `https://agent-relay.the9ball.net/mcp` と `Authorization: Bearer <キー>`（ヘッダーを付けられない接続は `/mcp/<キー>`） |
@@ -84,11 +84,11 @@ routine の saved prompt には、少なくとも次を書く。
 ### 準備
 
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。中継の本体を入れる PR（#4）は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。#4 のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
-2. WAF を通る独自ドメインに移す。次の順で行う。workers.dev は手順 6 で閉じる。閉じるまでは、ゾーンの WAF とレート制限を通らない workers.dev の入口も残る。
+2. WAF を通る独自ドメインに移す。次の順で行う。workers.dev は準備の手順 6 で閉じる。閉じるまでは、ゾーンの WAF とレート制限を通らない workers.dev の入口も残る。
    1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp` と `/mcp/` 配下にかかる（`/mcp` は以前から対象）。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
    2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。マージの前に、そのホスト名に既存の DNS レコードや、ほかの Worker の独自ドメインがないことを確かめる（Workers Builds のデプロイは、確認なしでそれらを上書きする）。
    3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、ビルドトークンの権限を確かめる。
-   4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す（準備の手順 5 と同じく、ヘッダーを付けられるかで Bearer かパスかを選ぶ）。登録し直したら、独自ドメインで害のない認証付きの操作（`list_inbox` など）が成功することを確かめる。
+   4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す（下の準備の手順 5 と同じく、ヘッダーを付けられるかで Bearer かパスかを選ぶ）。登録し直したら、独自ドメインで害のない認証付きの操作（`list_inbox` など）が成功することを確かめる。
 3. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
 
    ```sh
