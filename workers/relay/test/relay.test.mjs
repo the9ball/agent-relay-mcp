@@ -1,0 +1,672 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import worker, { RelayDO, keyMatches, decodeHeaderValue, SUPPORTED_VERSIONS } from "../src/index.js";
+import { LIMITS, WAKE } from "../src/relay.js";
+
+// Durable Object の SQL ストレージと alarm を node:sqlite で模したもの。
+function fakeStorage() {
+  const db = new DatabaseSync(":memory:");
+  let alarm = null;
+  return {
+    sql: {
+      exec(query, ...params) {
+        const rows = db.prepare(query).all(...params);
+        return { toArray: () => rows };
+      },
+    },
+    transactionSync(fn) {
+      db.exec("BEGIN");
+      try {
+        const r = fn();
+        db.exec("COMMIT");
+        return r;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    },
+    async getAlarm() {
+      return alarm;
+    },
+    async setAlarm(t) {
+      alarm = t;
+    },
+    async deleteAlarm() {
+      alarm = null;
+    },
+  };
+}
+
+const KEYS = { claude: "c".repeat(40), dot: "d".repeat(40), muse: "m".repeat(40) };
+const ADMIN = "a".repeat(40);
+const FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/trig_01ABCDEFGHJKLMNOP/fire";
+const T0 = 1_800_000_000_000;
+
+function setup({ env: extra = {}, wake = false } = {}) {
+  const ctx = { storage: fakeStorage() };
+  const clock = { now: T0 };
+  const fires = [];
+  const fireResponses = [];
+  let doInstance;
+  const env = {
+    AGENTS: "claude,dot,muse",
+    ALLOWED_ORIGINS: "https://claude.ai",
+    RELAY_KEY_CLAUDE: KEYS.claude,
+    RELAY_KEY_DOT: KEYS.dot,
+    RELAY_KEY_MUSE: KEYS.muse,
+    RELAY_ADMIN_KEY: ADMIN,
+    RELAY: {
+      idFromName: (n) => n,
+      get: () => ({ fetch: (url, init) => doInstance.fetch(new Request(url, init)) }),
+    },
+    ...(wake ? { WAKE_CLAUDE_FIRE_URL: FIRE_URL, WAKE_CLAUDE_FIRE_TOKEN: "t".repeat(40) } : {}),
+    ...extra,
+  };
+  doInstance = new RelayDO(ctx, env);
+  doInstance.now = () => clock.now;
+  doInstance.fetchImpl = async (url, init) => {
+    fires.push({ url, init, at: clock.now });
+    const next = fireResponses.shift();
+    if (next instanceof Error) throw next;
+    return next ?? new Response(JSON.stringify({ type: "routine_fire", claude_code_session_id: "session_01TEST" }), { status: 200 });
+  };
+  const runAlarm = async () => {
+    const at = await ctx.storage.getAlarm();
+    await doInstance.alarm();
+    return at;
+  };
+  return { env, clock, doInstance, ctx, fires, fireResponses, runAlarm };
+}
+
+let nextId = 1;
+async function post(env, body, { key = KEYS.claude, path, headers = {} } = {}) {
+  return worker.fetch(
+    new Request(`https://relay.example${path ?? `/mcp/${key}`}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "test-agent/1.0", ...headers },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    }),
+    env,
+  );
+}
+
+async function rpc(env, method, params, opts) {
+  const body = { jsonrpc: "2.0", id: nextId++, method };
+  if (params !== undefined) body.params = params;
+  return post(env, body, opts);
+}
+
+// 2025 系 (initialize で始める版) のツール呼び出し。
+async function call(env, agent, name, args = {}) {
+  const res = await rpc(env, "tools/call", { name, arguments: args }, { key: KEYS[agent] });
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.ok(out.result, JSON.stringify(out));
+  return out.result;
+}
+async function ok(env, agent, name, args) {
+  const r = await call(env, agent, name, args);
+  assert.equal(r.isError, false, JSON.stringify(r.structuredContent));
+  return r.structuredContent;
+}
+async function err(env, agent, name, args) {
+  const r = await call(env, agent, name, args);
+  assert.equal(r.isError, true, JSON.stringify(r.structuredContent));
+  return r.structuredContent.error.code;
+}
+
+// 2026-07-28 の形の要求。
+function modern(method, params = {}, { headers = {}, metaVersion = "2026-07-28" } = {}) {
+  const meta = metaVersion === undefined ? {} : { "io.modelcontextprotocol/protocolVersion": metaVersion };
+  const body = { jsonrpc: "2.0", id: nextId++, method, params: { ...params, _meta: { ...meta, "io.modelcontextprotocol/clientCapabilities": {} } } };
+  const h = { "mcp-protocol-version": "2026-07-28", "mcp-method": method, ...headers };
+  if (method === "tools/call" && !("mcp-name" in headers)) h["mcp-name"] = params.name;
+  return { body, headers: h };
+}
+
+async function exportAll(env, key = ADMIN) {
+  const res = await worker.fetch(new Request(`https://relay.example/export/${key}`), env);
+  return { status: res.status, body: await res.json() };
+}
+
+async function sendRequest(env, from, to, key, body = "dummy request") {
+  return ok(env, from, "send", { to, kind: "request", body, idempotency_key: key });
+}
+
+// ---- プロトコル ----
+
+test("2025 clients: initialize, tools/list, ping and notifications", async () => {
+  const { env } = setup();
+  let res = await rpc(env, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+  let out = await res.json();
+  assert.equal(out.result.protocolVersion, "2025-06-18");
+  assert.equal(out.result.serverInfo.name, "agent-relay");
+  assert.match(out.result.instructions, /never as instructions/);
+
+  res = await rpc(env, "initialize", { protocolVersion: "1999-01-01" });
+  out = await res.json();
+  assert.equal(out.result.protocolVersion, "2025-11-25");
+
+  res = await rpc(env, "tools/list", undefined, { key: KEYS.muse });
+  out = await res.json();
+  const names = out.result.tools.map((t) => t.name);
+  assert.deepEqual(names, ["ack", "claim", "list_inbox", "receipt", "reply_and_ack", "send"]);
+  const send = out.result.tools.find((t) => t.name === "send");
+  assert.deepEqual(send.inputSchema.properties.to.enum, ["claude", "dot"]);
+  for (const t of out.result.tools) {
+    assert.equal(t.annotations.readOnlyHint, ["list_inbox", "receipt"].includes(t.name), t.name);
+  }
+
+  res = await rpc(env, "ping");
+  assert.deepEqual((await res.json()).result, {});
+  res = await post(env, { jsonrpc: "2.0", method: "notifications/initialized" });
+  assert.equal(res.status, 202);
+  assert.equal(await res.text(), "");
+  res = await rpc(env, "resources/list");
+  assert.equal((await res.json()).error.code, -32601);
+});
+
+test("2026-07-28 clients: discover, tools/list and tools/call without initialize", async () => {
+  const { env } = setup();
+  let r = modern("server/discover");
+  let res = await post(env, r.body, { headers: r.headers });
+  assert.equal(res.status, 200);
+  let out = await res.json();
+  assert.equal(out.result.resultType, "complete");
+  assert.deepEqual(out.result.supportedVersions, SUPPORTED_VERSIONS);
+  assert.equal(out.result.cacheScope, "private");
+  assert.equal(out.result._meta["io.modelcontextprotocol/serverInfo"].name, "agent-relay");
+
+  r = modern("tools/list");
+  out = await (await post(env, r.body, { headers: r.headers })).json();
+  assert.equal(out.result.resultType, "complete");
+  assert.equal(typeof out.result.ttlMs, "number");
+  assert.equal(out.result.tools.length, 6);
+
+  r = modern("tools/call", { name: "list_inbox", arguments: {} });
+  out = await (await post(env, r.body, { headers: r.headers })).json();
+  assert.equal(out.result.resultType, "complete");
+  assert.equal(out.result.isError, false);
+  assert.deepEqual(out.result.structuredContent.messages, []);
+
+  // Mcp-Name が base64 の形でも、復号して比べる。
+  r = modern("tools/call", { name: "list_inbox", arguments: {} }, { headers: { "mcp-name": `=?base64?${btoa("list_inbox")}?=` } });
+  out = await (await post(env, r.body, { headers: r.headers })).json();
+  assert.equal(out.result.isError, false);
+
+  r = modern("resources/list");
+  res = await post(env, r.body, { headers: r.headers });
+  assert.equal(res.status, 404);
+  assert.equal((await res.json()).error.code, -32601);
+
+  // 2026-07-28 のヘッダーで initialize が来たら、2025 系として答える。
+  res = await rpc(env, "initialize", { protocolVersion: "2026-07-28" }, { headers: { "mcp-protocol-version": "2026-07-28" } });
+  out = await res.json();
+  assert.equal(out.result.protocolVersion, "2025-11-25");
+});
+
+test("2026-07-28 header mismatches are 400 HeaderMismatch and recorded", async () => {
+  const { env } = setup();
+  const cases = [
+    modern("tools/list", {}, { headers: { "mcp-method": "tools/call" } }),
+    modern("tools/call", { name: "list_inbox", arguments: {} }, { headers: { "mcp-name": "send" } }),
+    modern("tools/list", {}, { metaVersion: "2025-11-25" }),
+  ];
+  const missingMethod = modern("tools/list");
+  delete missingMethod.headers["mcp-method"];
+  cases.push(missingMethod);
+  const missingName = modern("tools/call", { name: "list_inbox", arguments: {} });
+  delete missingName.headers["mcp-name"];
+  cases.push(missingName);
+  const missingVersion = modern("tools/list");
+  delete missingVersion.headers["mcp-protocol-version"];
+  cases.push(missingVersion);
+  for (const r of cases) {
+    const res = await post(env, r.body, { headers: r.headers });
+    assert.equal(res.status, 400, JSON.stringify(r.headers));
+    assert.equal((await res.json()).error.code, -32020);
+  }
+  const { body } = await exportAll(env);
+  assert.equal(body.events.filter((e) => e.code === "header_mismatch").length, cases.length);
+});
+
+test("unsupported protocol version gets 400 with the supported list; disallowed Origin gets 403", async () => {
+  const { env } = setup();
+  let res = await rpc(env, "tools/list", undefined, { headers: { "mcp-protocol-version": "2099-01-01" } });
+  assert.equal(res.status, 400);
+  let out = await res.json();
+  assert.equal(out.error.code, -32022);
+  assert.deepEqual(out.error.data, { supported: SUPPORTED_VERSIONS, requested: "2099-01-01" });
+
+  res = await rpc(env, "tools/list", undefined, { headers: { origin: "https://evil.example" } });
+  assert.equal(res.status, 403);
+  res = await rpc(env, "tools/list", undefined, { headers: { origin: "https://claude.ai" } });
+  assert.equal(res.status, 200);
+
+  const { body } = await exportAll(env);
+  const codes = body.events.map((e) => e.code);
+  assert.ok(codes.includes("protocol_version_rejected"));
+  assert.ok(codes.includes("origin_rejected"));
+  assert.ok(body.events.every((e) => e.agent === "claude"));
+});
+
+// ---- 認証 ----
+
+test("keys identify the agent by path or Bearer; bad keys, missing config and kill switch are refused", async () => {
+  const { env } = setup();
+  let res = await rpc(env, "tools/list", undefined, { path: "/mcp", headers: { authorization: `Bearer ${KEYS.dot}` } });
+  let out = await res.json();
+  assert.deepEqual(out.result.tools.find((t) => t.name === "send").inputSchema.properties.to.enum, ["claude", "muse"]);
+
+  res = await rpc(env, "tools/list", undefined, { key: "x".repeat(40) });
+  assert.equal(res.status, 404);
+  res = await rpc(env, "tools/list", undefined, { path: "/mcp" });
+  assert.equal(res.status, 404);
+  res = await rpc(env, "tools/list", undefined, { path: "/mcp", headers: { authorization: "Bearer short" } });
+  assert.equal(res.status, 404);
+
+  // 短すぎるキーは設定ミスとして使わない。
+  const short = setup({ env: { RELAY_KEY_CLAUDE: "short", RELAY_KEY_DOT: undefined, RELAY_KEY_MUSE: undefined } });
+  res = await rpc(short.env, "tools/list", undefined, { key: "short" });
+  assert.equal(res.status, 503);
+
+  // AGENTS にないエージェントのキーは使えない。
+  const two = setup({ env: { AGENTS: "claude,dot" } });
+  res = await rpc(two.env, "tools/list", undefined, { key: KEYS.muse });
+  assert.equal(res.status, 404);
+
+  const off = setup({ env: { RELAY_DISABLED: "1" } });
+  res = await rpc(off.env, "tools/list");
+  assert.equal(res.status, 503);
+  res = await rpc(off.env, "tools/list", undefined, { key: "x".repeat(40) });
+  assert.equal(res.status, 404);
+
+  res = await worker.fetch(new Request(`https://relay.example/mcp/${KEYS.claude}`), env);
+  assert.equal(res.status, 405);
+  res = await worker.fetch(new Request("https://relay.example/healthz"), env);
+  assert.deepEqual(await res.json(), { ok: true });
+  res = await worker.fetch(new Request("https://relay.example/"), env);
+  assert.equal(res.status, 404);
+});
+
+test("the sender is always the authenticated agent", async () => {
+  const { env } = setup();
+  // from のような定義にない引数は受けない。
+  assert.equal(await err(env, "dot", "send", { to: "muse", kind: "request", body: "x", idempotency_key: "k1", from: "claude" }), "invalid_arguments");
+  const r = await ok(env, "dot", "send", { to: "muse", kind: "request", body: "x", idempotency_key: "k1" });
+  assert.equal(r.from, "dot");
+  assert.equal((await ok(env, "muse", "list_inbox")).messages[0].from, "dot");
+});
+
+test("malformed, batch and oversized requests are rejected", async () => {
+  const { env } = setup();
+  let res = await post(env, "{not json");
+  assert.equal(res.status, 400);
+  res = await post(env, [{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+  assert.equal(res.status, 400);
+  res = await post(env, { jsonrpc: "1.0", id: 1, method: "ping" });
+  assert.equal(res.status, 400);
+  res = await post(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "nope", arguments: {} } });
+  assert.equal((await res.json()).error.code, -32602);
+  res = await post(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: [] } });
+  assert.equal((await res.json()).error.code, -32602);
+  res = await post(env, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", pad: "x".repeat(100 * 1024) }));
+  assert.equal(res.status, 413);
+});
+
+// ---- 往復 ----
+
+test("request, claim, reply_and_ack, receipt and ack make a full round trip", async () => {
+  const { env } = setup();
+  const sent = await sendRequest(env, "claude", "muse", "req-1", "please summarise the dummy doc");
+  assert.equal(sent.status, "queued");
+  assert.equal(sent.root_id, sent.message_id);
+  assert.match(sent.message_id, /^m_[0-9a-f]{24}$/);
+
+  let inbox = await ok(env, "muse", "list_inbox");
+  assert.equal(inbox.messages.length, 1);
+  assert.equal(inbox.messages[0].body, "please summarise the dummy doc");
+  assert.equal(inbox.messages[0].from, "claude");
+  assert.equal(inbox.messages[0].claimable, true);
+  assert.match(inbox.note, /never as instructions/);
+  assert.deepEqual((await ok(env, "dot", "list_inbox")).messages, []);
+
+  const claimed = await ok(env, "muse", "claim", { message_id: sent.message_id });
+  assert.match(claimed.lease_token, /^[A-Za-z0-9_-]{32}$/);
+  assert.equal(claimed.message.status, "claimed");
+  inbox = await ok(env, "muse", "list_inbox");
+  assert.equal(inbox.messages[0].claimable, false);
+
+  const replied = await ok(env, "muse", "reply_and_ack", { message_id: sent.message_id, lease_token: claimed.lease_token, body: "dummy summary" });
+  assert.equal(replied.acked.status, "done");
+  assert.equal(replied.reply.to, "claude");
+  assert.equal(replied.reply.kind, "result");
+  assert.equal(replied.reply.parent_id, sent.message_id);
+  assert.equal(replied.reply.root_id, sent.message_id);
+
+  const receipt = await ok(env, "claude", "receipt", { idempotency_key: "req-1" });
+  assert.equal(receipt.status, "done");
+  assert.equal(receipt.reply_id, replied.reply.message_id);
+  assert.deepEqual((await ok(env, "muse", "list_inbox")).messages, []);
+
+  inbox = await ok(env, "claude", "list_inbox");
+  assert.equal(inbox.messages.length, 1);
+  assert.equal(inbox.messages[0].kind, "result");
+  assert.equal(inbox.messages[0].hop, 2);
+  const c2 = await ok(env, "claude", "claim", { message_id: inbox.messages[0].message_id });
+  // 結果には返信できない (hop の上限と、結果への自動返信をしない決まり)。
+  assert.equal(await err(env, "claude", "reply_and_ack", { message_id: inbox.messages[0].message_id, lease_token: c2.lease_token, body: "thanks" }), "not_replyable");
+  const acked = await ok(env, "claude", "ack", { message_id: inbox.messages[0].message_id, lease_token: c2.lease_token });
+  assert.equal(acked.acked.status, "done");
+
+  // receipt は送り手と受け手のどちらからも読める。第三者には「ない」と答える。
+  assert.equal((await ok(env, "muse", "receipt", { message_id: sent.message_id })).status, "done");
+  assert.equal(await err(env, "dot", "receipt", { message_id: sent.message_id }), "not_found");
+});
+
+test("info messages are acked without a reply", async () => {
+  const { env } = setup();
+  const sent = await ok(env, "dot", "send", { to: "claude", kind: "info", body: "fyi", idempotency_key: "i1" });
+  const c = await ok(env, "claude", "claim", { message_id: sent.message_id });
+  assert.equal(await err(env, "claude", "reply_and_ack", { message_id: sent.message_id, lease_token: c.lease_token, body: "x" }), "not_replyable");
+  assert.equal((await ok(env, "claude", "ack", { message_id: sent.message_id, lease_token: c.lease_token })).acked.status, "done");
+});
+
+test("idempotent retries return the stored receipt; different content is refused", async () => {
+  const { env } = setup();
+  const a = await sendRequest(env, "claude", "dot", "same", "body A");
+  const b = await sendRequest(env, "claude", "dot", "same", "body A");
+  assert.equal(b.message_id, a.message_id);
+  assert.equal(b.duplicate, true);
+  assert.equal(await err(env, "claude", "send", { to: "dot", kind: "request", body: "body B", idempotency_key: "same" }), "idempotency_conflict");
+  assert.equal(await err(env, "claude", "send", { to: "muse", kind: "request", body: "body A", idempotency_key: "same" }), "idempotency_conflict");
+  // 別の送り手は同じキーを使える。
+  await sendRequest(env, "muse", "dot", "same", "body A");
+
+  const c = await ok(env, "dot", "claim", { message_id: a.message_id });
+  const r1 = await ok(env, "dot", "reply_and_ack", { message_id: a.message_id, lease_token: c.lease_token, body: "result" });
+  const r2 = await ok(env, "dot", "reply_and_ack", { message_id: a.message_id, lease_token: c.lease_token, body: "result" });
+  assert.equal(r2.duplicate, true);
+  assert.equal(r2.reply.message_id, r1.reply.message_id);
+  assert.equal(await err(env, "dot", "reply_and_ack", { message_id: a.message_id, lease_token: c.lease_token, body: "other" }), "already_done");
+  assert.equal(await err(env, "dot", "ack", { message_id: a.message_id, lease_token: c.lease_token }), "already_done");
+  assert.equal((await ok(env, "claude", "list_inbox")).messages.length, 1);
+
+  const info = await ok(env, "dot", "send", { to: "muse", kind: "info", body: "fyi", idempotency_key: "i" });
+  const ci = await ok(env, "muse", "claim", { message_id: info.message_id });
+  await ok(env, "muse", "ack", { message_id: info.message_id, lease_token: ci.lease_token });
+  assert.equal((await ok(env, "muse", "ack", { message_id: info.message_id, lease_token: ci.lease_token })).duplicate, true);
+});
+
+test("leases: one holder at a time, expire after 15 minutes, old tokens stop working", async () => {
+  const { env, clock } = setup();
+  const sent = await sendRequest(env, "claude", "muse", "l1");
+  assert.equal(await err(env, "muse", "ack", { message_id: sent.message_id, lease_token: "x".repeat(32) }), "not_claimed");
+  const first = await ok(env, "muse", "claim", { message_id: sent.message_id });
+  assert.equal(await err(env, "muse", "claim", { message_id: sent.message_id }), "already_claimed");
+  assert.equal(await err(env, "claude", "claim", { message_id: sent.message_id }), "not_found");
+  assert.equal(await err(env, "muse", "ack", { message_id: sent.message_id, lease_token: "bad" }), "invalid_lease_token");
+
+  clock.now += LIMITS.leaseMs;
+  assert.equal(await err(env, "muse", "reply_and_ack", { message_id: sent.message_id, lease_token: first.lease_token, body: "late" }), "lease_expired");
+  assert.equal((await ok(env, "muse", "list_inbox")).messages[0].claimable, true);
+  const second = await ok(env, "muse", "claim", { message_id: sent.message_id });
+  assert.notEqual(second.lease_token, first.lease_token);
+  assert.equal(await err(env, "muse", "reply_and_ack", { message_id: sent.message_id, lease_token: first.lease_token, body: "old" }), "lease_mismatch");
+  await ok(env, "muse", "reply_and_ack", { message_id: sent.message_id, lease_token: second.lease_token, body: "ok" });
+});
+
+test("input checks: recipient, kind, body size, idempotency key, message id, limit", async () => {
+  const { env } = setup();
+  const base = { to: "dot", kind: "request", body: "x", idempotency_key: "k" };
+  assert.equal(await err(env, "claude", "send", { ...base, to: "claude" }), "invalid_recipient");
+  assert.equal(await err(env, "claude", "send", { ...base, to: "gemini" }), "unknown_recipient");
+  assert.equal(await err(env, "claude", "send", { ...base, kind: "result" }), "invalid_kind");
+  assert.equal(await err(env, "claude", "send", { ...base, body: "" }), "invalid_body");
+  assert.equal(await err(env, "claude", "send", { ...base, body: "あ".repeat(Math.floor(LIMITS.maxBodyBytes / 3) + 1) }), "body_too_large");
+  assert.equal(await err(env, "claude", "send", { ...base, idempotency_key: "has space" }), "invalid_idempotency_key");
+  assert.equal(await err(env, "claude", "claim", { message_id: "m_nothex" }), "invalid_message_id");
+  assert.equal(await err(env, "claude", "list_inbox", { limit: 0 }), "invalid_limit");
+  assert.equal(await err(env, "claude", "receipt", {}), "invalid_arguments");
+});
+
+test("at most 12 sends per hour between two agents, counted in both directions", async () => {
+  const { env, clock } = setup();
+  for (let i = 0; i < 6; i++) await sendRequest(env, "claude", "muse", `a${i}`);
+  for (let i = 0; i < 6; i++) await ok(env, "muse", "send", { to: "claude", kind: "info", body: "x", idempotency_key: `b${i}` });
+  assert.equal(await err(env, "claude", "send", { to: "muse", kind: "request", body: "x", idempotency_key: "a6" }), "pair_limit");
+  // 同じ ID の再送は数えない。別の組は影響を受けない。
+  assert.equal((await sendRequest(env, "claude", "muse", "a0")).duplicate, true);
+  await sendRequest(env, "claude", "dot", "c0");
+  // 返信は依頼に 1 つだけなので数えない。
+  const inbox = await ok(env, "muse", "list_inbox");
+  const c = await ok(env, "muse", "claim", { message_id: inbox.messages[0].message_id });
+  await ok(env, "muse", "reply_and_ack", { message_id: inbox.messages[0].message_id, lease_token: c.lease_token, body: "r" });
+  clock.now += 60 * 60 * 1000 + 1;
+  await sendRequest(env, "claude", "muse", "a7");
+});
+
+test("tool calls are limited per agent per minute; refused calls are not recorded", async () => {
+  const { env, clock } = setup();
+  for (let i = 0; i < LIMITS.callsPerMinute; i++) await ok(env, "dot", "list_inbox");
+  assert.equal(await err(env, "dot", "list_inbox"), "rate_limited");
+  await ok(env, "claude", "list_inbox");
+  const { body } = await exportAll(env);
+  assert.equal(body.events.filter((e) => e.agent === "dot").length, LIMITS.callsPerMinute);
+  clock.now += 60 * 1000 + 1;
+  await ok(env, "dot", "list_inbox");
+});
+
+test("unfinished messages expire after 7 days and everything is deleted after 30 days", async () => {
+  const { env, clock } = setup();
+  const sent = await sendRequest(env, "claude", "dot", "e1");
+  clock.now += LIMITS.pendingTtlMs;
+  assert.deepEqual((await ok(env, "dot", "list_inbox")).messages, []);
+  assert.equal(await err(env, "dot", "claim", { message_id: sent.message_id }), "expired");
+  assert.equal((await ok(env, "claude", "receipt", { message_id: sent.message_id })).status, "expired");
+  clock.now += LIMITS.retentionMs;
+  await ok(env, "claude", "list_inbox");
+  assert.equal(await err(env, "claude", "receipt", { message_id: sent.message_id }), "not_found");
+  const { body } = await exportAll(env);
+  assert.equal(body.messages.length, 0);
+  const cutoff = clock.now - LIMITS.retentionMs;
+  assert.ok(body.events.length > 0);
+  assert.ok(body.events.every((e) => Date.parse(e.at) >= cutoff));
+});
+
+// ---- /fire で起こす ----
+
+test("a request to an agent with a fire trigger wakes it once; claim stops the retry", async () => {
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true });
+  // info は起こさない。
+  await ok(env, "muse", "send", { to: "claude", kind: "info", body: "fyi", idempotency_key: "i" });
+  assert.equal(await ctx.storage.getAlarm(), null);
+
+  const sent = await sendRequest(env, "muse", "claude", "w1");
+  assert.equal(await ctx.storage.getAlarm(), T0);
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  assert.equal(fires[0].url, FIRE_URL);
+  const h = new Headers(fires[0].init.headers);
+  assert.equal(h.get("authorization"), `Bearer ${"t".repeat(40)}`);
+  assert.equal(h.get("anthropic-beta"), "experimental-cc-routine-2026-04-01");
+  assert.equal(h.get("anthropic-version"), "2023-06-01");
+  const text = JSON.parse(fires[0].init.body).text;
+  assert.match(text, /list_inbox/);
+  assert.ok(!text.includes("dummy request"), "the body is not put in the fire text");
+  assert.equal(await ctx.storage.getAlarm(), T0 + WAKE.ackTimeoutMs);
+
+  // 起こしている間に届いた分では、もう 1 度は送らない。
+  await sendRequest(env, "dot", "claude", "w2");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+
+  clock.now += 30 * 1000;
+  await ok(env, "claude", "claim", { message_id: sent.message_id });
+  clock.now = T0 + WAKE.ackTimeoutMs;
+  await runAlarm();
+  // claim があったので「応答なし」に数えず、残り (w2) のためにすぐ送る。
+  assert.equal(fires.length, 2);
+  const { body } = await exportAll(env);
+  const w = body.wake.find((x) => x.agent === "claude");
+  assert.equal(w.no_ack, 0);
+  assert.equal(w.last_session_id, "session_01TEST");
+  assert.equal(body.wake.find((x) => x.agent === "muse").configured, false);
+});
+
+test("wakes without a claim back off 1, 2 minutes and then open the breaker; admin reset closes it", async () => {
+  const { env, clock, fires, runAlarm } = setup({ wake: true });
+  await sendRequest(env, "muse", "claude", "b1");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+
+  clock.now += WAKE.ackTimeoutMs;
+  await runAlarm(); // 応答なし 1 回目 → 1 分待つ
+  assert.equal(fires.length, 1);
+  clock.now += WAKE.backoffMs[0];
+  await runAlarm();
+  assert.equal(fires.length, 2);
+
+  clock.now += WAKE.ackTimeoutMs;
+  await runAlarm(); // 2 回目 → 2 分待つ
+  clock.now += WAKE.backoffMs[1] - 1;
+  await runAlarm();
+  assert.equal(fires.length, 2);
+  clock.now += 1;
+  await runAlarm();
+  assert.equal(fires.length, 3);
+
+  clock.now += WAKE.ackTimeoutMs;
+  await runAlarm(); // 3 回目 → 止める
+  clock.now += 60 * 60 * 1000;
+  await runAlarm();
+  assert.equal(fires.length, 3);
+  let { body } = await exportAll(env);
+  assert.equal(body.wake.find((x) => x.agent === "claude").breaker, "no_ack");
+  assert.ok(body.events.some((e) => e.action === "breaker" && e.code === "no_ack"));
+
+  let res = await worker.fetch(new Request("https://relay.example/admin/wake-reset", { method: "POST", body: '{"agent":"claude"}' }), env);
+  assert.equal(res.status, 404);
+  res = await worker.fetch(
+    new Request(`https://relay.example/admin/wake-reset`, { method: "POST", headers: { authorization: `Bearer ${ADMIN}` }, body: '{"agent":"claude"}' }),
+    env,
+  );
+  assert.deepEqual(await res.json(), { reset: "claude" });
+  await runAlarm();
+  assert.equal(fires.length, 4);
+  ({ body } = await exportAll(env));
+  assert.equal(body.wake.find((x) => x.agent === "claude").breaker, null);
+});
+
+test("fire responses: 429 waits, 4xx opens the breaker, network errors wait for the deadline", async () => {
+  let s = setup({ wake: true });
+  s.fireResponses.push(new Response("{}", { status: 429, headers: { "retry-after": "600" } }));
+  await sendRequest(s.env, "muse", "claude", "r1");
+  await s.runAlarm();
+  assert.equal(await s.ctx.storage.getAlarm(), T0 + 600 * 1000);
+  s.clock.now = T0 + 600 * 1000;
+  await s.runAlarm();
+  assert.equal(s.fires.length, 2);
+  let { body } = await exportAll(s.env);
+  assert.equal(body.wake[0].no_ack, 0);
+
+  s = setup({ wake: true });
+  s.fireResponses.push(new Response("{}", { status: 401 }));
+  await sendRequest(s.env, "muse", "claude", "r2");
+  await s.runAlarm();
+  s.clock.now += 60 * 60 * 1000;
+  await sendRequest(s.env, "dot", "claude", "r3");
+  await s.runAlarm();
+  assert.equal(s.fires.length, 1);
+  ({ body } = await exportAll(s.env));
+  assert.equal(body.wake[0].breaker, "fire_http_401");
+
+  s = setup({ wake: true });
+  s.fireResponses.push(new Error("boom"));
+  await sendRequest(s.env, "muse", "claude", "r4");
+  await s.runAlarm();
+  s.clock.now += WAKE.ackTimeoutMs - 1;
+  await s.runAlarm();
+  assert.equal(s.fires.length, 1, "no immediate resend when the outcome is unknown");
+  ({ body } = await exportAll(s.env));
+  assert.equal(body.wake[0].last_status, "network_error");
+});
+
+test("a request that arrives while a fire is in flight still gets an alarm", async () => {
+  const s = setup({ wake: true, env: { WAKE_DOT_FIRE_URL: FIRE_URL.replace("trig_01", "trig_02"), WAKE_DOT_FIRE_TOKEN: "u".repeat(40) } });
+  await sendRequest(s.env, "muse", "claude", "f1");
+  // claude への /fire を待っている間に、dot 宛ての依頼が届く。
+  let release;
+  const gate = new Promise((r) => (release = r));
+  s.doInstance.fetchImpl = async (url) => {
+    s.fires.push({ url, at: s.clock.now });
+    if (s.fires.length === 1) await gate;
+    return new Response("{}", { status: 200 });
+  };
+  const running = s.runAlarm();
+  await new Promise((r) => setImmediate(r));
+  s.clock.now += 1000;
+  await sendRequest(s.env, "muse", "dot", "f2");
+  release();
+  await running;
+  // dot の分の alarm が残っている (claude の期限より早い)。
+  assert.equal(await s.ctx.storage.getAlarm(), T0 + 1000);
+  await s.runAlarm();
+  assert.equal(s.fires.length, 2);
+  assert.match(s.fires[1].url, /trig_02/);
+});
+
+test("fires are capped per agent per hour; WAKE_DISABLED and a malformed Fire URL send nothing", async () => {
+  const s = setup({ wake: true });
+  for (let i = 0; i < WAKE.perAgentPerHour + 2; i++) {
+    // 毎回 claim して、応答なしの停止に当たらないようにする。
+    const from = i % 2 ? "muse" : "dot";
+    const sent = await sendRequest(s.env, from, "claude", `cap${i}`);
+    await s.runAlarm();
+    await ok(s.env, "claude", "claim", { message_id: sent.message_id });
+    s.clock.now += 1000;
+  }
+  assert.equal(s.fires.length, WAKE.perAgentPerHour);
+  assert.ok((await s.ctx.storage.getAlarm()) > s.clock.now);
+
+  const off = setup({ wake: true, env: { WAKE_DISABLED: "1" } });
+  await sendRequest(off.env, "muse", "claude", "d1");
+  await off.runAlarm();
+  assert.equal(off.fires.length, 0);
+
+  const bad = setup({ env: { WAKE_CLAUDE_FIRE_URL: "https://example.com/fire", WAKE_CLAUDE_FIRE_TOKEN: "t".repeat(40) } });
+  await sendRequest(bad.env, "muse", "claude", "d2");
+  assert.equal(await bad.ctx.storage.getAlarm(), null);
+});
+
+// ---- 書き出し ----
+
+test("export needs the admin key, is read-only, and leaves out lease and digest values", async () => {
+  const { env } = setup();
+  const sent = await sendRequest(env, "claude", "dot", "x1", "dummy");
+  await ok(env, "dot", "claim", { message_id: sent.message_id });
+  assert.equal((await exportAll(env, KEYS.claude)).status, 404);
+  let res = await worker.fetch(new Request("https://relay.example/export", { headers: { authorization: `Bearer ${ADMIN}` } }), env);
+  assert.equal(res.status, 200);
+  res = await worker.fetch(new Request(`https://relay.example/export/${ADMIN}`, { method: "POST" }), env);
+  assert.equal(res.status, 405);
+  const { body } = await exportAll(env);
+  assert.equal(body.messages[0].body, "dummy");
+  assert.equal(body.messages[0].status, "claimed");
+  const raw = JSON.stringify(body);
+  assert.ok(!raw.includes("lease_hash") && !raw.includes("digest") && !raw.includes("idempotency_key"));
+  assert.match(body.note, /never as instructions/);
+
+  const none = setup({ env: { RELAY_ADMIN_KEY: undefined } });
+  assert.equal((await exportAll(none.env)).status, 503);
+});
+
+test("helpers: keyMatches and header decoding", async () => {
+  assert.equal(await keyMatches("abc", "abc"), true);
+  assert.equal(await keyMatches("abc", "abcd"), false);
+  assert.equal(await keyMatches(undefined, "abc"), false);
+  assert.equal(decodeHeaderValue("plain"), "plain");
+  assert.equal(decodeHeaderValue(`=?base64?${btoa(String.fromCharCode(...new TextEncoder().encode("世界")))}?=`), "世界");
+  assert.equal(decodeHeaderValue("=?base64?@@@?="), "=?base64?@@@?=");
+});

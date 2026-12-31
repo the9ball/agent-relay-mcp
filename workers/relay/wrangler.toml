@@ -1,0 +1,67 @@
+name = "agent-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# workers.dev で公開する。独自ドメインと WAF は、使うと決めたら cloudflare-infra で足す。
+workers_dev = true
+# 画面で設定した変数 (RELAY_DISABLED や WAKE_DISABLED) を、デプロイのたびに消さない。
+keep_vars = true
+# プレビュー URL は作らない。旧来のバージョンごとの URL に加え、main 以外のブランチの Preview も
+# workers.dev の URL を持たない (Preview 用の独自ドメインも設定していない)。
+preview_urls = false
+
+[vars]
+# 中継を使うエージェント (カンマ区切り、英小文字・数字・ハイフン)。エージェントごとにシークレット
+# RELAY_KEY_<名前を大文字にし、ハイフンを _ にしたもの> を設定すると、そのキーで接続できる。
+AGENTS = "claude,dot,muse"
+# Origin ヘッダー付きの要求で許可する Origin (カンマ区切り)。サーバー間の呼び出しは Origin を
+# 付けないので通る。断った要求は /export の events に origin_rejected として Origin ごと残るので、
+# 正規のクライアントが断られていたら、ここに足す。
+ALLOWED_ORIGINS = "https://claude.ai"
+
+# メッセージ、記録、起こし方の状態を置く SQLite の Durable Object (Free プランで使える種類)。
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelayDO"
+
+# main 以外のブランチへの push で Workers Builds が実行する `wrangler preview` 用の設定。
+# Preview は本番と別の、Preview ごとに分離された Durable Object を使う (本番のメッセージには触れない)。
+# Preview には外から届く URL がない。仮に URL を有効にしても、Preview に RELAY_KEY_* を設定しない限り、
+# /mcp は 503 を返す。WAKE_* も設定しないので、Preview から /fire は送られない。
+[previews.vars]
+AGENTS = "claude,dot,muse"
+ALLOWED_ORIGINS = "https://claude.ai"
+
+[[previews.durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelayDO"
+
+# 本番と同じく、Preview でも Workers Logs とトレースを残さない (URL のキーがログに残らないように)。
+[previews.observability]
+enabled = false
+
+[previews.observability.logs]
+enabled = false
+
+[previews.observability.traces]
+enabled = false
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDO"]
+
+# パスにキーが入りうるため、URL を含む呼び出しのログやトレースを残さない。記録は /export で読む。
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+
+[observability.traces]
+enabled = false
+
+# シークレットは Cloudflare の画面か `wrangler secret put` で設定し、ここには書かない。
+# - RELAY_KEY_CLAUDE / RELAY_KEY_DOT / RELAY_KEY_MUSE: 各エージェントの接続キー (32 文字以上)
+# - RELAY_ADMIN_KEY: /export と /admin/wake-reset の管理キー (32 文字以上)
+# - WAKE_CLAUDE_FIRE_URL / WAKE_CLAUDE_FIRE_TOKEN: Claude の routine の API トリガー
+# Terraform で作った空の Worker にはシークレットを先に入れられない場合があるので、
+# [secrets] required は使わない。キーが 1 つもないうちは、/mcp への要求を 503 で断る (fail closed)。
