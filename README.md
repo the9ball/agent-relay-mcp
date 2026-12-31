@@ -86,7 +86,7 @@ routine の saved prompt には、少なくとも次を書く。
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。中継の本体を入れる PR（#4）は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。#4 のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
 2. WAF を通る独自ドメインに移す。workers.dev は下の準備の手順 6 で閉じる。閉じるまでは、ゾーンの WAF とレート制限を通らない workers.dev の入口も残る。独自ドメインへは次の順で移す。
    1. cloudflare-infra で、WAF とレート制限を足す PR をマージし、Apply する。WAF は `agent-relay.the9ball.net` で使わないパスを遮断する。レート制限は Free プランではホストで絞れず、ゾーンの全ホストの `/mcp` と `/mcp/` 配下にかかる（`/mcp` は以前から対象）。`/export` と `/admin/wake-reset` にはレート制限をかけず、管理キーで守る。
-   2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。マージの前に、そのホスト名に既存の DNS レコードや、ほかの Worker の独自ドメインがないことを確かめる（Workers Builds のデプロイは、確認なしでそれらを上書きする）。
+   2. その後で、独自ドメインを足す PR をマージする。WAF より先に独自ドメインができると、遮断の規則がかからない入口が開く。マージの前に、そのホスト名に既存の DNS レコードや、ほかの Worker の独自ドメインがないことを確かめる（ほかの Worker の独自ドメインは、Workers Builds のデプロイで確認なしに付け替えられる。既存の DNS レコードがあると、デプロイが失敗することがある）。
    3. 本番のビルドが成功したら、証明書の発行を数分待ってから、`https://agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。ビルドが失敗したときは、ビルドトークンの権限を確かめる。
    4. 先に workers.dev の URL でコネクタや routine を登録していた場合は、独自ドメインの URL で登録し直す（下の準備の手順 5 と同じく、ヘッダーを付けられるかで Bearer かパスかを選ぶ）。登録し直したら、独自ドメインで害のない認証付きの操作（`list_inbox` など）が成功することを確かめる。
 3. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
@@ -99,7 +99,7 @@ routine の saved prompt には、少なくとも次を書く。
    ```
 
 4. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
-5. 各サービスにコネクタを登録する。ヘッダーを付けられるサービスは `/mcp` と Bearer で、付けられないサービス（claude.ai のコネクタなど）は `/mcp/<そのエージェントのキー>` で登録する。`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
+5. 各サービスに、独自ドメインの URL でコネクタを登録する。ヘッダーを付けられるサービスは `/mcp` と Bearer で、付けられないサービス（claude.ai のコネクタなど）は `/mcp/<そのエージェントのキー>` で登録する。`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
 6. 独自ドメインでコネクタが動くことを確かめたら、`workers_dev = false` にする PR で workers.dev を閉じる。マージの後で、workers.dev の URL に届かなくなったことを確かめる（Preview は `preview_urls = false` で、もとから URL を持たない）。
 7. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
 
