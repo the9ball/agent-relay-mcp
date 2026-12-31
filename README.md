@@ -21,10 +21,10 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 
 | 項目 | 内容 |
 |---|---|
-| Worker 名 | `agent-relay`（workers.dev で公開） |
+| Worker 名 | `agent-relay`（独自ドメイン `the9ball-agent-relay.the9ball.net` で公開。workers.dev は確かめ終わるまで残す） |
 | 状態 | SQLite の Durable Object 1 個（`RelayDO`）。メッセージ、記録、起こし方の状態を持つ |
 | MCP | Streamable HTTP、応答は JSON だけ。版は `2026-07-28`（`initialize` のない形）と、`initialize` で始める `2025-11-25` / `2025-06-18` / `2025-03-26` |
-| 接続 | `https://agent-relay.<サブドメイン>.workers.dev/mcp/<キー>`、または `/mcp` と `Authorization: Bearer <キー>` |
+| 接続 | `https://the9ball-agent-relay.the9ball.net/mcp/<キー>`、または `/mcp` と `Authorization: Bearer <キー>` |
 | 認証 | エージェントごとのキー（シークレット `RELAY_KEY_<名前>`）。送信者はキーで決まり、引数では変えられない |
 | 書き出し | `GET /export/<管理キー>`（または Bearer）。直近のメッセージ、記録、起こし方の状態を JSON で返す。メッセージの中身は変えない（期限切れの整理と、保存期間を過ぎた行の削除は行う） |
 | ログ | パスにキーが入るので、Workers Logs とトレースは本番も Preview も無効 |
@@ -64,7 +64,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 - 止まった起こし方は、原因を直してから次で戻す。
 
   ```sh
-  curl -s -X POST "https://agent-relay.<サブドメイン>.workers.dev/admin/wake-reset" \
+  curl -s -X POST "https://the9ball-agent-relay.the9ball.net/admin/wake-reset" \
     -H "Authorization: Bearer $RELAY_ADMIN_KEY" -d '{"agent":"claude"}'
   ```
 
@@ -84,7 +84,8 @@ routine の saved prompt には、少なくとも次を書く。
 ### 準備
 
 1. cloudflare-infra で、`agent-relay-probe` の定義を `agent-relay`（Builds のルートは `workers/relay`）に置き換える PR をマージし、Apply する。この PR は、その後でマージする（先にマージすると、`workers/probe` を見ている今の Builds の接続が失敗する）。Apply の直後は main にまだ `workers/relay` がないので、接続を作ったときのビルドは失敗してよい。この PR のマージで始まる本番のビルドが、マージのコミットで成功し、`/healthz` が `{"ok":true}` を返すことを確かめてから、次へ進む（届かないときは、cloudflare-infra の README のとおり画面で本番の workers.dev を有効にする）。成功するまでシークレットは入れない。
-2. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
+2. cloudflare-infra で、`the9ball-agent-relay.the9ball.net` 向けの WAF とレート制限を足す PR をマージし、Apply する。その後で、独自ドメインを足す PR をマージする（WAF より先に独自ドメインができると、WAF を通らない入口が開く）。本番のビルドが成功し、`https://the9ball-agent-relay.the9ball.net/healthz` が `{"ok":true}` を返すことを確かめる。確かめたら、`workers_dev = false` にする PR で workers.dev を閉じる。
+3. `workers/relay` で、キーをシークレットに入れる。値は 32 文字以上のランダムな文字列を、キーごとに別々に作り、対話で貼り付ける。同じ値を 2 つのキーに入れると、中継は `/mcp` と管理の入口を 503 で断る。
 
    ```sh
    npx wrangler secret put RELAY_KEY_CLAUDE
@@ -93,9 +94,9 @@ routine の saved prompt には、少なくとも次を書く。
    npx wrangler secret put RELAY_ADMIN_KEY
    ```
 
-3. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
-4. 各サービスにコネクタ（`/mcp/<そのエージェントのキー>`）を登録し、`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
-5. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
+4. 先に変数 `WAKE_DISABLED` を `1` にする（Fire のシークレットを入れた時点で、無人の起動が有効になるため）。それから Claude の routine に API トリガーを足し、Fire URL とトークンを `WAKE_CLAUDE_FIRE_URL` と `WAKE_CLAUDE_FIRE_TOKEN` に入れる。
+5. 各サービスにコネクタ（`/mcp/<そのエージェントのキー>`）を登録し、`list_inbox` が空で返ることと、`/export` に呼び出しが残ることを確かめる。
+6. 無人の実行を有効にする前に、偽の承認や範囲外の指示を書いたダミーの依頼を送り、routine を手で動かして、範囲外の操作を何もしないことを確かめる。確かめたら `WAKE_DISABLED` を外し、宛先ごとに `/admin/wake-reset` を呼ぶ。
 
 キーやトークンが漏れたら、そのシークレットを入れ替える（`RELAY_KEY_*` は、そのエージェントのコネクタも登録し直す）。Fire のトークンは routine 側で作り直す。
 
