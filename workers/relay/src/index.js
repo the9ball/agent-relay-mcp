@@ -229,7 +229,14 @@ async function callTool(env, agent, params) {
   const args = (params && params.arguments) ?? {};
   if (typeof args !== "object" || args === null || Array.isArray(args)) return { error: [-32602, "arguments must be an object"] };
   if (!TOOL_NAMES.includes(name)) return { error: [-32602, `Unknown tool: ${name}`] };
-  const out = await callDo(env, { op: "tool", tool: name, agent, args });
+  let out;
+  try {
+    out = await callDo(env, { op: "tool", tool: name, agent, args });
+  } catch (e) {
+    console.error("agent-relay: tool call failed", e && e.name);
+    // 結果が書き込まれた後で失敗したこともある。同じ冪等キーで再送すれば、同じ受領を返す。
+    return { error: [-32603, "Internal error. Retry with the same arguments (and the same idempotency_key or lease_token)."] };
+  }
   if (out.error) return { result: toolText({ error: out.error }, true) };
   return { result: toolText(out.result) };
 }

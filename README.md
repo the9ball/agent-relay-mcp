@@ -74,7 +74,7 @@ routine の saved prompt には、少なくとも次を書く。
 ### 停止
 
 - **中継全体:** 画面で Worker の変数 `RELAY_DISABLED` を `1` にすると、正しいキーの `/mcp` を 503 で断り、`/fire` も送らない（キーが違う要求は 404 のまま）。返信や完了も受け付けないので、作業中の実行を終わらせてから止めるときは、先に `WAKE_DISABLED` を入れて待つ。
-- **起こし方だけ:** 変数 `WAKE_DISABLED` を `1` にすると、`/fire` を送らない。メッセージのやり取りは続く。止めている間（`RELAY_DISABLED` の間も）は、`/export` の `inflight_since` が空に戻らない。`inflight_since` から 5 分を過ぎた後に `/admin/wake-reset` を呼ぶと空になる（5 分以内の reset では、その回の結果を待つために残す）。変数を戻しても、止めていた間に届いた分は、次に成功したツールの呼び出し（どのエージェントのものでも）か `/admin/wake-reset` まで起こさない。すぐ起こすときは、宛先ごとに `/admin/wake-reset` を呼ぶ（止まっていた起こし方も戻る）。
+- **起こし方だけ:** 変数 `WAKE_DISABLED` を `1` にすると、`/fire` を送らない。メッセージのやり取りは続く。止めている間（`RELAY_DISABLED` の間も）は、`/export` の `inflight_since` が空に戻らない。`inflight_since` から 5 分を過ぎた後に `/admin/wake-reset` を呼ぶと空になる（5 分以内の reset では、その回の結果を待つために残す）。変数を戻しても、止めていた間に届いた分は、次に成功したツールの呼び出し（どのエージェントのものでも）か `/admin/wake-reset` まで起こさない（止める前に立てた見直しの時刻が来れば、その時にも起こす）。すぐ起こすときは、宛先ごとに `/admin/wake-reset` を呼ぶ（止まっていた起こし方も戻る）。
 - すでに送った `/fire` で始まった routine の実行は、中継では止められない。止めるには routine 側で実行を止め、API トリガーのトークンを作り直す。
 - `wrangler.toml` の `keep_vars = true` により、どちらも後のデプロイで消えない。設定した後は、curl と `/export` で効いていることを確かめる。
 

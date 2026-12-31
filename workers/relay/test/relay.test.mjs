@@ -842,7 +842,8 @@ test("an alarm failure fails send (a retry restores it) but never loses a claime
     if (failNext-- > 0) throw new Error("alarm storage failed");
     return realSet(t);
   };
-  await assert.rejects(post(s.env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { to: "claude", kind: "request", body: "dummy", idempotency_key: "af1" } } }, { key: KEYS.muse }));
+  const failed = await (await post(s.env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { to: "claude", kind: "request", body: "dummy", idempotency_key: "af1" } } }, { key: KEYS.muse })).json();
+  assert.equal(failed.error.code, -32603);
   assert.equal(await s.ctx.storage.getAlarm(), null);
   const again = await ok(s.env, "muse", "send", { to: "claude", kind: "request", body: "dummy", idempotency_key: "af1" });
   assert.equal(again.duplicate, true);
@@ -856,4 +857,29 @@ test("an alarm failure fails send (a retry restores it) but never loses a claime
   assert.match(c.lease_token, /./);
   assert.equal(failNext, 0, "the claim tried to set the alarm");
   await ok(s.env, "claude", "ack", { message_id: again.message_id, lease_token: c.lease_token });
+});
+
+test("a reply_and_ack whose alarm fails returns a JSON-RPC error, and a retry after the lease returns the same receipt and restores the alarm", async () => {
+  const s = setup({ wake: true });
+  const sent = await sendRequest(s.env, "claude", "muse", "ra1");
+  const c = await ok(s.env, "muse", "claim", { message_id: sent.message_id });
+  await s.ctx.storage.deleteAlarm();
+  const realSet = s.ctx.storage.setAlarm;
+  let failNext = 1;
+  s.ctx.storage.setAlarm = async (t) => {
+    if (failNext-- > 0) throw new Error("alarm storage failed");
+    return realSet(t);
+  };
+  const args = { message_id: sent.message_id, lease_token: c.lease_token, body: "dummy result" };
+  const res = await post(s.env, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "reply_and_ack", arguments: args } }, { key: KEYS.muse });
+  const body = await res.json();
+  assert.equal(body.id, 7);
+  assert.equal(body.error.code, -32603);
+  assert.match(body.error.message, /Retry with the same arguments/);
+  assert.equal(await s.ctx.storage.getAlarm(), null);
+
+  s.clock.now += 20 * 60 * 1000;
+  const again = await ok(s.env, "muse", "reply_and_ack", args);
+  assert.equal(again.duplicate, true);
+  assert.notEqual(await s.ctx.storage.getAlarm(), null);
 });
