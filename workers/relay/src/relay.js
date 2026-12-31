@@ -443,7 +443,7 @@ export class RelayDO {
       if (!wakeConfig(this.env, agent)) continue;
       const st = this.sql.exec("SELECT breaker, inflight_at FROM wake_state WHERE agent = ?", agent).toArray()[0];
       if (st && st.breaker) continue;
-      if ((st && st.inflight_at !== null) || this.pendingFor(agent, now) > 0) return true;
+      if ((st && st.inflight_at !== null) || this.pendingFor(agent, now) > 0 || this.leaseDue(agent, now) !== null) return true;
     }
     return false;
   }
@@ -490,6 +490,18 @@ export class RelayDO {
       .toArray()[0].n;
   }
 
+  // まだ有効な lease で処理中の依頼と結果のうち、lease がいちばん早く切れる時刻。
+  // 処理中の実行が終えずに止まったら、この時刻に見直して起こし直す。
+  leaseDue(agent, now) {
+    return this.sql
+      .exec(
+        `SELECT MIN(lease_expires_at) AS t FROM messages WHERE recipient = ? AND kind IN ('request', 'result') AND expires_at > ?
+          AND status = 'claimed' AND lease_expires_at > ?`,
+        agent, now, now,
+      )
+      .toArray()[0].t;
+  }
+
   firesSince(agent, since) {
     const q = agent
       ? this.sql.exec("SELECT COUNT(*) AS n, MIN(at) AS first FROM events WHERE action = 'fire' AND agent = ? AND at > ?", agent, since)
@@ -532,7 +544,13 @@ export class RelayDO {
       this.sql.exec("UPDATE wake_state SET no_ack = 0 WHERE agent = ?", agent);
     }
 
-    if (this.pendingFor(agent, now) === 0) return null;
+    if (this.pendingFor(agent, now) === 0) {
+      // 残りが lease 中のものだけでも、その lease が切れる時刻に見直す
+      // (claim した実行が ack せずに止まった場合に、起こし直せるように)。
+      const due = this.leaseDue(agent, now);
+      if (due !== null) this.schedule(due);
+      return null;
+    }
     // 起こした実行がまだ lease を持って作業中なら、2 つ目の実行は起こさない。
     // lease が切れる時刻に見直す (残りがあれば、その時に起こす)。
     const busyUntil = this.sql

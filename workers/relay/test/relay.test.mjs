@@ -883,3 +883,38 @@ test("a reply_and_ack whose alarm fails returns a JSON-RPC error, and a retry af
   assert.equal(again.duplicate, true);
   assert.notEqual(await s.ctx.storage.getAlarm(), null);
 });
+
+test("the only request claimed and then abandoned is woken again when its lease expires", async () => {
+  const { env, clock, ctx, fires, runAlarm } = setup({ wake: true });
+  const t0 = clock.now;
+  const m = await sendRequest(env, "muse", "claude", "only1");
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  clock.now += 60 * 1000;
+  await ok(env, "claude", "claim", { message_id: m.message_id });
+  const leaseEnd = clock.now + LIMITS.leaseMs;
+  // 起こしてから 5 分後の確認。claim があったので inflight を解き、lease の切れる時刻に見直す。
+  clock.now = t0 + 5 * 60 * 1000;
+  await runAlarm();
+  assert.equal(fires.length, 1);
+  assert.equal(await ctx.storage.getAlarm(), leaseEnd);
+  // 入力がないまま lease が切れる。
+  clock.now = leaseEnd;
+  await runAlarm();
+  assert.equal(fires.length, 2);
+
+  // alarm を失っても、残っている lease があれば次の呼び出しで見直しを立て直す。
+  const { env: env2, clock: clock2, ctx: ctx2, fires: fires2, runAlarm: runAlarm2 } = setup({ wake: true });
+  const m2 = await sendRequest(env2, "muse", "claude", "only2");
+  await ok(env2, "claude", "claim", { message_id: m2.message_id });
+  const leaseEnd2 = clock2.now + LIMITS.leaseMs;
+  await ctx2.storage.deleteAlarm();
+  await ok(env2, "dot", "list_inbox");
+  assert.equal(await ctx2.storage.getAlarm(), clock2.now);
+  await runAlarm2();
+  assert.equal(fires2.length, 0);
+  assert.equal(await ctx2.storage.getAlarm(), leaseEnd2);
+  clock2.now = leaseEnd2;
+  await runAlarm2();
+  assert.equal(fires2.length, 1);
+});
