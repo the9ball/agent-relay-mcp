@@ -833,3 +833,27 @@ test("Fire redirects are not followed and stop wakes; duplicated keys fail close
   assert.equal(res.status, 503);
   assert.equal((await exportAll(adminDup.env)).status, 503);
 });
+
+test("an alarm failure fails send (a retry restores it) but never loses a claimed lease", async () => {
+  const s = setup({ wake: true });
+  const realSet = s.ctx.storage.setAlarm;
+  let failNext = 1;
+  s.ctx.storage.setAlarm = async (t) => {
+    if (failNext-- > 0) throw new Error("alarm storage failed");
+    return realSet(t);
+  };
+  await assert.rejects(post(s.env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send", arguments: { to: "claude", kind: "request", body: "dummy", idempotency_key: "af1" } } }, { key: KEYS.muse }));
+  assert.equal(await s.ctx.storage.getAlarm(), null);
+  const again = await ok(s.env, "muse", "send", { to: "claude", kind: "request", body: "dummy", idempotency_key: "af1" });
+  assert.equal(again.duplicate, true);
+  assert.equal(await s.ctx.storage.getAlarm(), s.clock.now);
+
+  // もう 1 件残っていると、claim の後で予定を立て直そうとする。その設定が失敗しても lease は返る。
+  await sendRequest(s.env, "dot", "claude", "af2");
+  await s.ctx.storage.deleteAlarm();
+  failNext = 1;
+  const c = await ok(s.env, "claude", "claim", { message_id: again.message_id });
+  assert.match(c.lease_token, /./);
+  assert.equal(failNext, 0, "the claim tried to set the alarm");
+  await ok(s.env, "claude", "ack", { message_id: again.message_id, lease_token: c.lease_token });
+});

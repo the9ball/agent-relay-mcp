@@ -759,7 +759,19 @@ export class RelayDO {
       else throw new RelayError("unknown_tool", "unknown tool");
       const mid = result.message_id ?? result.acked?.message_id ?? result.message?.message_id ?? null;
       this.event({ at: now, agent, action: `tool:${op}`, message_id: mid, ok: true, code: result.duplicate ? "duplicate" : null });
-      await this.flushAlarm();
+      if (op === "send" || op === "reply_and_ack") {
+        // 起こす必要が生まれる呼び出し。alarm を設定できなければ失敗として返し、
+        // 同じ冪等キーでの再送で立て直してもらう (再送は同じ受領を返す)。
+        await this.flushAlarm();
+      } else {
+        // claim の lease_token などを失わないよう、alarm の失敗では呼び出しを失敗にしない。
+        // 予定は次に成功した呼び出しで立て直す (needsWake)。
+        try {
+          await this.flushAlarm();
+        } catch (e) {
+          console.error("agent-relay: setting the alarm failed", e && e.name);
+        }
+      }
       return { result };
     } catch (e) {
       if (e instanceof RelayError) return this.fail(agent, op, args, e, now);
