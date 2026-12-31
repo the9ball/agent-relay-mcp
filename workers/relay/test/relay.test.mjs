@@ -1003,6 +1003,31 @@ test("list_inbox returns the oldest messages first across queued and claimed one
   assert.deepEqual(r.messages.map((m) => m.message_id), ids.slice(0, 2));
 });
 
+test("list_inbox says whether more messages are waiting", async () => {
+  const { env } = setup();
+  const ids = [];
+  for (let i = 0; i < 2; i++) ids.push((await sendRequest(env, "muse", "claude", `m${i}`)).message_id);
+  // ちょうど件数の上限と同じ数なら、続きはない。
+  let r = await ok(env, "claude", "list_inbox", { limit: 2 });
+  assert.equal(r.messages.length, 2);
+  assert.equal(r.more, false);
+  // 未処理だけで上限を超える。
+  ids.push((await sendRequest(env, "muse", "claude", "m2")).message_id);
+  r = await ok(env, "claude", "list_inbox", { limit: 2 });
+  assert.equal(r.more, true);
+  // 未処理と claim 済みを合わせて上限を超える。
+  await ok(env, "claude", "claim", { message_id: ids[2] });
+  r = await ok(env, "claude", "list_inbox", { limit: 2 });
+  assert.deepEqual(r.messages.map((m) => m.message_id), ids.slice(0, 2));
+  assert.equal(r.more, true);
+  r = await ok(env, "claude", "list_inbox", { limit: 3 });
+  assert.equal(r.more, false);
+  // claim 済みだけで上限を超える。
+  for (const id of ids.slice(0, 2)) await ok(env, "claude", "claim", { message_id: id });
+  r = await ok(env, "claude", "list_inbox", { limit: 2 });
+  assert.equal(r.more, true);
+});
+
 test("a result wakes the agent that sent the request", async () => {
   const { env, clock, ctx, fires, runAlarm } = setup({ wake: true, env: WAKE_ALL });
   const sent = await sendRequest(env, "muse", "claude", "r1");
