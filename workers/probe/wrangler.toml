@@ -5,7 +5,8 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 # 画面で設定した変数 (PROBE_DISABLED など) を、デプロイのたびに消さない。
 keep_vars = true
-# バージョンごとのプレビュー URL は作らない (DO を使う Worker では作られないが、明示しておく)。
+# プレビュー URL は作らない。旧来のバージョンごとの URL に加え、main 以外のブランチの Preview も
+# workers.dev の URL を持たない (Preview 用の独自ドメインも設定していない)。
 preview_urls = false
 
 # Origin ヘッダー付きの要求で許可する Origin (カンマ区切り)。サーバー間の呼び出しは Origin を
@@ -21,7 +22,8 @@ class_name = "ProbeDO"
 
 # main 以外のブランチへの push で Workers Builds が実行する `wrangler preview` 用の設定。
 # Preview は本番と別の、Preview ごとに分離された Durable Object を使う (本番の記録には触れない)。
-# PROBE_KEY は Preview に設定しないので、Preview の /mcp/ と /log/ は 503 を返す。
+# Preview には外から届く URL がない。仮に URL を有効にしても、PROBE_KEY を Preview に設定しない限り、
+# /mcp/<任意の値> と /log/<任意の値> は 503 を返す。
 [previews.vars]
 ALLOWED_ORIGINS = "https://claude.ai"
 

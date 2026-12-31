@@ -37,7 +37,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 Cloudflare の操作とシークレットの設定は、所有者が手作業で行う。Worker の入れ物と Workers Builds の接続は [the9ball/cloudflare-infra](https://github.com/the9ball/cloudflare-infra) の Terraform で作り、コード、Durable Object、workers.dev はこのリポジトリの wrangler で管理する。
 
 1. cloudflare-infra で `agent-relay-probe` の入れ物と Workers Builds の接続を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」と「Workers Builds の接続」）。接続は、このリポジトリの `main` を、ルートディレクトリ `workers/probe` でつなぐ。画面の Settings > Builds > Connect ではつながない。つなぐと Terraform の State と食い違う。
-2. コードをデプロイする。`main` への push ごとに、Workers Builds が `npx wrangler deploy` でデプロイする。つないだだけでは最初のビルドが始まらないことがあるので、そのときは `main` に commit を push する。`main` 以外のブランチへの push では Preview のビルド（`npx wrangler preview`）が走る。Preview は `wrangler.toml` の `previews` の設定で、本番と別の、Preview ごとに分離された Durable Object を使う。Preview に `PROBE_KEY` は入れない（`wrangler preview secret put` などを使わない）ので、Preview の `/mcp/` と `/log/` は 503 を返す。この時点では `PROBE_KEY` が未設定なので、Worker は `/mcp/` と `/log/` への要求を 503 で断る（ほかのパスは 404）。Builds が使えないときは、手元の `workers/probe` で `npx wrangler deploy` を実行してもよい。
+2. コードをデプロイする。`main` への push ごとに、Workers Builds が `npx wrangler deploy` でデプロイする。つないだだけでは最初のビルドが始まらないことがあるので、そのときは `main` に commit を push する。`main` 以外のブランチへの push では Preview のビルド（`npx wrangler preview`）が走る。`wrangler preview` は open beta のコマンドで、古い wrangler にはない。このリポジトリは wrangler の版を固定しておらず、Builds の `npx` は 2026-12-30 時点で 4.177.0 を使った。Preview は `wrangler.toml` の `previews` の設定で、本番と別の、Preview ごとに分離された Durable Object を使う。`preview_urls = false` で Preview 用の独自ドメインもないので、Preview には外から届く URL がない。`PROBE_KEY` は、個別の Preview にも、新しい Preview に引き継がれる Previews Base にも入れない（画面でも、`wrangler preview secret put` や `wrangler preview base-config secret put` でも設定しない）。仮に URL を有効にしても、`PROBE_KEY` がなければ Preview の `/mcp/<任意の値>` と `/log/<任意の値>` は 503 を返す。この時点では `PROBE_KEY` が未設定なので、Worker は `/mcp/` と `/log/` への要求を 503 で断る（ほかのパスは 404）。Builds が使えないときは、手元の `workers/probe` で `npx wrangler deploy` を実行してもよい。
 3. `PROBE_KEY` を作り（32 文字以上）、設定する。値はコード、Issue、PR に書かない。`wrangler secret put` も画面での設定も、新しい版を作ってデプロイする。
 
    ```sh
@@ -83,7 +83,7 @@ Workers Free で動く想定（SQLite の Durable Object は Free で使える�
 ### 停止と片付け
 
 - **一時停止:** 画面で Worker の変数 `PROBE_DISABLED` を `1` にすると、`/mcp/` と `/log/` への正しいキーの要求を 503 で断る。キーが違う要求は、これまでどおり 404。`wrangler.toml` の `keep_vars = true` により、後のデプロイでもこの変数は消えない。設定した後と、その後にデプロイしたときは、正しいキーの要求が 503 になることを curl で確かめる。
-- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `terraform/workers_agent_relay_probe.tf` をファイルごと消して Apply し（Plan は Worker と Builds の接続の destroy 2。手順は cloudflare-infra の README の「新しい Worker を追加する」の末尾）、Worker と Durable Object のデータを消す。Preview とその Durable Object が残っていたら、それも消す（Worker を消したときに一緒に消えるかは確かめていない）。`wrangler delete` で先に消すと、Terraform の State と食い違う。Durable Object を持つ Worker を Terraform の削除だけで消せるかは確かめていない。断られたら、Durable Object を消す migration（`deleted_classes`）を先にデプロイする。
+- **片付け:** コネクタと routine（API トリガーのトークンを含む）を削除し、cloudflare-infra で `terraform/workers_agent_relay_probe.tf` をファイルごと消して Apply し（Plan は Worker と Builds の接続の destroy 2。手順は cloudflare-infra の README の「新しい Worker を追加する」の末尾）、Worker と Durable Object のデータを消す。Preview とその Durable Object が残っていたら、`workers/probe` で `npx wrangler preview delete --name <Preview の名前>` を実行して消す（Preview を消すとその Durable Object も消える。Worker を消したときに一緒に消えるかは確かめていない）。`wrangler delete` で先に消すと、Terraform の State と食い違う。Durable Object を持つ Worker を Terraform の削除だけで消せるかは確かめていない。断られたら、Durable Object を消す migration（`deleted_classes`）を先にデプロイする。
 
 ## 開発
 
