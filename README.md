@@ -22,7 +22,7 @@ Muse、ChatGPT Dot、Claude などの自律エージェントの間で、依頼�
 | Claude Duet（無人の予定タスク） | `probe_read` は成功、`probe_write` は承認待ちで止まった |
 
 - 無人の書き込みは routine の `/fire` で起こす経路に寄せる。Duet の無人実行は書き込みの前で承認待ちになったので、読み取りと通知に使う。
-- 空振り（`probe_read` だけの routine）を 3 回起動しても、5 時間枠の使用率は 1% 刻みの表示で変わらなかった。1 回あたり 5 時間枠の 0.3% 未満と見積もる。
+- 空振り（`probe_read` だけの routine）を 3 回起動しても、5 時間枠の使用率は 1% 刻みの表示で変わらなかった。3 回の合計が 1% 未満なので、1 回あたり 5 時間枠の約 0.33% 未満と見積もる（測った前後に枠のリセットはなかった）。
 
 ## workers/probe（確認用 Worker）
 
@@ -53,7 +53,7 @@ Cloudflare の操作とシークレットの設定は、所有者が手作業で
 1. cloudflare-infra で `agent-relay-probe` の入れ物と Workers Builds の接続を作る PR をマージし、Apply する（手順は cloudflare-infra の README の「新しい Worker を追加する」と「Workers Builds の接続」）。接続は、このリポジトリの `main` を、ルートディレクトリ `workers/probe` でつなぐ。画面の Settings > Builds > Connect ではつながない。つなぐと Terraform の State と食い違う。
 2. コードをデプロイする。`main` への push ごとに、Workers Builds が `npx wrangler deploy` でデプロイする。つないだだけでは最初のビルドが始まらないことがあるので、そのときは `main` に commit を push する。
 
-   2026-12-31 の最初のデプロイでは、`wrangler.toml` が `workers_dev = true` なのに workers.dev が無効のままだった。そのときは画面の Settings > Domains & Routes で workers.dev の本番側を有効にする（Preview 側は無効のままにする）。有効にした後、ルートの `/` が `{"error":"not found"}` を返せば届いている。
+   2026-12-31 の最初のデプロイでは、`wrangler.toml` が `workers_dev = true` なのに workers.dev が無効のままだった。そのときは画面の Settings > Domains & Routes で workers.dev の本番側を有効にする（Preview 側は無効のままにする）。有効にした後、ルートの `/` が HTTP 404 と `{"error":"not found"}` を返せば届いている。
 
    `main` 以外のブランチへの push では Preview のビルド（`npx wrangler preview`）が走る。`wrangler preview` は open beta のコマンドで、古い wrangler にはない。このリポジトリは wrangler の版を固定しておらず、Builds の `npx` は 2026-12-30 時点で 4.177.0 を使った。fork からの PR で Preview のビルドが走るかは確かめていない。
 
@@ -76,7 +76,7 @@ Cloudflare の操作とシークレットの設定は、所有者が手作業で
    unset PROBE_KEY
    ```
 
-Workers Free で動く想定（SQLite の Durable Object は Free で使える）。確認が終わったら、cloudflare-infra で `terraform/workers_agent_relay_probe.tf` をファイルごと消して Apply し、Worker と Builds の接続を消す。
+Workers Free で動く想定（SQLite の Durable Object は Free で使える）。確認が終わったら、「停止と片付け」の順に消す。
 
 ### 試験の手順
 
@@ -107,7 +107,7 @@ curl -sS -w '\nHTTP %{http_code}\n' -X POST "$FIRE_URL" \
   -H "anthropic-beta: experimental-cc-routine-2026-04-01" \
   -H "Content-Type: application/json" \
   -d '{"text":"probe run"}'
-unset ROUTINE_TOKEN
+unset ROUTINE_TOKEN FIRE_URL
 ```
 
 ほかのエージェントに `/fire` を送らせる場合、シークレットの置換が URL のパスに効くかを先に確かめる。Muse の Secure Vault は、ヘッダーの値は実値に置き換えたが、URL のパスの中は置き換えず、`invalid routine ID` の 400 になった。Fire URL は平文の設定にし、トークンだけをシークレットにする。
@@ -119,7 +119,7 @@ unset ROUTINE_TOKEN
 - `probe_read` は nonce を発行して記録も残すが、`readOnlyHint: true` を宣言している。読み取りを自動で承認するクライアントでは、nonce の発行も無人で通る前提の測定になる。中継の本体でこの形を使うかは、改めて判断する。
 - nonce は `PROBE_KEY` から導いた鍵で署名するので、キーを知っていれば `probe_read` を呼ばずに nonce を作れる。`ok` の書き込み記録は「キーの持ち主が書き込んだ」ことを示すだけで、サーバーが発行した nonce を使った証明にはならない。無人で通ったかは、各サービスのセッション画面と照合して判定する。
 - `/log` は呼び出しが届いた証拠であって、人の承認がなかったことの証明ではない。試行ごとにラベルや note を変え、各サービスのセッション画面と突き合わせて、承認の操作がなかったことを確かめる。
-- claude.ai は接続のたびに、まず `MCP-Protocol-Version: 2026-07-28` を送る。この Worker はその版に対応していないので 400 で断り、`/log` に `transport` の `protocol_version_rejected` が残る。claude.ai はその後、対応する版で接続し直す。2026-07-28 の仕様は `initialize` をなくして状態を持たない形に変わったので、この確認用 Worker には足さず、中継の本体で対応する。
+- 2026-12-31 の試験では、claude.ai は最初に `MCP-Protocol-Version: 2026-07-28` を送った。この Worker はその版に対応していないので 400 で断り、`/log` に `transport` の `protocol_version_rejected` が残る。claude.ai はその後、対応する版で接続し直す。2026-07-28 の仕様は `initialize` をなくして状態を持たない形に変わったので、この確認用 Worker には足さず、中継の本体で対応する。
 
 ### 停止と片付け
 
