@@ -6,7 +6,7 @@
 //   Authorization: Bearer <キー>。応答は JSON のみ (SSE なし)。キーでエージェントを決める。
 // - MCP の版は 2026-07-28 (initialize のない、要求ごとに版を送る形) と、
 //   initialize で始める 2025-11-25 / 2025-06-18 / 2025-03-26 の両方を受ける。
-// - 記録の書き出しは GET /export/<管理キー> (または Bearer)。読むだけ。
+// - 記録の書き出しは GET /export/<管理キー> (または Bearer)。メッセージの中身は変えない (期限切れの整理と古い行の削除は行う)。
 // - 起こし方の停止の解除は POST /admin/wake-reset (Bearer の管理キー)。
 // - 状態は SQLite の Durable Object 1 個 (src/relay.js)。
 

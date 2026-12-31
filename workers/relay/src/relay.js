@@ -164,6 +164,8 @@ export class RelayDO {
     // Durable Object がすべて止まるので、呼び出しごとの問い合わせは索引で絞れる形にする。
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_live ON messages (status, expires_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS messages_pair ON messages (sender, recipient, created_at)");
+    // 宛先ごとの未処理の一覧と件数は、ほかの宛先の行を読まないように宛先から絞る。
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_recipient_live ON messages (recipient, status, expires_at)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY,
       at INTEGER NOT NULL,

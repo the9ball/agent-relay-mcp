@@ -965,6 +965,10 @@ test("the queries that run on every call use indexes instead of reading whole ta
   await exportAll(env);
   const scans = [...ctx.storage.plans].filter(([q, plan]) => /\bSCAN (messages|events|wake_state)\b/.test(plan) && !/ORDER BY \w+ DESC LIMIT \?$/.test(q));
   assert.deepEqual(scans, []);
+  // 宛先ごとの問い合わせは、ほかの宛先の行を読まないよう宛先から絞る。
+  const byRecipient = [...ctx.storage.plans].filter(([q]) => /^SELECT .* FROM messages WHERE recipient = \?/.test(q));
+  assert.ok(byRecipient.length >= 3);
+  for (const [q, plan] of byRecipient) assert.match(plan, /USING (COVERING )?INDEX \w+ \(recipient=\?/, q);
   // 書き出しの 2 つは新しい順に読んで件数で止まる (全行は読まない)。
   assert.ok([...ctx.storage.plans.keys()].some((q) => q.startsWith("SELECT * FROM messages WHERE created_at >= ?")));
 });
