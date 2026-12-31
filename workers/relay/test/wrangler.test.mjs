@@ -23,8 +23,20 @@ test("wrangler.toml keeps workers.dev and preview URLs closed and the custom dom
   // Preview も workers.dev の URL を持たない。
   assert.match(top, /^preview_urls\s*=\s*false$/m);
   // 独自ドメインの route を消すと、デプロイが独自ドメインを送らなくなる。
-  assert.match(
-    top,
-    /^routes\s*=\s*\[\s*\{\s*pattern\s*=\s*"agent-relay\.the9ball\.net"\s*,\s*custom_domain\s*=\s*true\s*\}\s*,?\s*\]/m,
+  // route の数、キーの順、引用符の種類は問わず、この route があることだけを確かめる。
+  assert.ok(
+    routeTables(top).some(
+      (t) =>
+        /(^|[{,])\s*pattern\s*=\s*(["'])agent-relay\.the9ball\.net\2\s*(?=[,}])/.test(t) &&
+        /(^|[{,])\s*custom_domain\s*=\s*true\s*(?=[,}])/.test(t),
+    ),
+    "routes に agent-relay.the9ball.net の独自ドメインがない",
   );
 });
+
+// 最上位の routes = [ ... ] の中にある { ... } を、1 つずつ返す。
+function routeTables(top) {
+  const m = top.match(/^routes\s*=\s*\[([\s\S]*?)\]/m);
+  if (!m) return [];
+  return m[1].match(/\{[^{}]*\}/g) ?? [];
+}
