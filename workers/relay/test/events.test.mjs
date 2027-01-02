@@ -352,3 +352,39 @@ test("expired pending challenge is not activated after a restart", async () => {
   assert.equal((await pending).error.data.reason, "stale");
   assert.equal(rows(s, "event_subscriptions").length, 0);
 });
+
+test("subscription boundary allows eight distinct subscriptions and rejects the ninth as busy", async () => {
+  const s = fixture();
+  for (let i = 0; i < 8; i++) await subscribe(s, params(URL + i));
+  assert.equal(rows(s, "event_subscriptions").length, 8);
+  assert.equal(s.calls.length, 8);
+  const rejected = await request(s, SUB, params(URL + "overflow"));
+  assert.equal(rejected.error.code, -32015);
+  assert.equal(rejected.error.data.reason, "busy");
+  assert.equal(rows(s, "event_subscriptions").length, 8);
+  assert.equal(rows(s, "event_pending").length, 0);
+  assert.equal(s.calls.length, 8);
+});
+
+test("outbox boundary keeps exactly 256 entries and saves the next message with queue_full", async () => {
+  const s = fixture();
+  for (let i = 0; i < 8; i++) await subscribe(s, params(URL + i));
+  // Advance only the synthetic clock to stay below the existing pair send limit.
+  for (let i = 0; i < 32; i++) {
+    if (i > 0 && i % 11 === 0) s.clock.now += 60 * 60 * 1000;
+    await sendRequest(s.env, "muse", "dot", "boundary-" + i);
+  }
+  assert.equal(outbox(s).length, 256);
+  assert.equal(rows(s, "events").filter((row) => row.code === "queue_full").length, 0);
+  const overflow = await sendRequest(s.env, "muse", "dot", "boundary-overflow");
+  assert.equal(outbox(s).length, 256);
+  assert.equal(rows(s, "messages").length, 33);
+  assert.ok(rows(s, "messages").some((row) => row.id === overflow.message_id && row.status === "queued"));
+  const inbox = await ok(s.env, "dot", "list_inbox", { limit: 50 });
+  assert.ok(inbox.messages.some((message) => message.message_id === overflow.message_id));
+  const suppressed = rows(s, "events").filter((row) => row.action === "event_enqueue" && row.code === "queue_full");
+  assert.equal(suppressed.length, 8);
+  assert.ok(suppressed.every((row) => row.ok === 0));
+  // Only the eight fake challenge calls occurred; the alarm never performed delivery.
+  assert.equal(s.calls.length, 8);
+});
