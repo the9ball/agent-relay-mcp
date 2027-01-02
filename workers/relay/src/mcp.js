@@ -10,6 +10,7 @@
 // - 起こし方の停止の解除は POST /admin/wake-reset (Bearer の管理キー)。
 // - 状態は SQLite の Durable Object 1 個 (src/relay.js)。
 
+import { eventConfig } from "./events.js";
 import { configuredAgents, envKeyName, LIMITS, UNTRUSTED_NOTE } from "./relay.js";
 
 export const MODERN_VERSION = "2026-07-28";
@@ -18,7 +19,7 @@ export const SUPPORTED_VERSIONS = [MODERN_VERSION, ...LEGACY_VERSIONS];
 const META_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
-const SERVER_INFO = { name: "agent-relay", version: "0.2.0" };
+const SERVER_INFO = { name: "agent-relay", version: "0.3.0" };
 const MAX_REQUEST_BYTES = 96 * 1024;
 const MIN_KEY_LENGTH = 32;
 const TOOLS_TTL_MS = 5 * 60 * 1000;
@@ -240,6 +241,27 @@ async function callTool(env, agent, params) {
   return { result: toolText(out.result) };
 }
 
+const EVENTS_METHODS = ["events/list", "events/subscribe", "events/unsubscribe"];
+async function eventCapabilities(env, agent) {
+  const capabilities = { tools: { listChanged: false } };
+  if (agent === "dot" && eventConfig(env)) {
+    const out = await callDo(env, { op: "events_status", agent });
+    if (out.result?.enabled) capabilities.events = {};
+  }
+  return capabilities;
+}
+
+async function callEvents(env, agent, method, params) {
+  if (agent !== "dot") return { error: [-32601, "Method not found"] };
+  try {
+    const out = await callDo(env, { op: "events_rpc", agent, method, params: params ?? {} });
+    if (out.error) return { error: [out.error.code, out.error.message, out.error.data] };
+    return { result: out.result };
+  } catch {
+    return { error: [-32603, "Internal error"] };
+  }
+}
+
 // 戻り値: { status, body }。body が null なら本文なし (202)。
 export async function handleMcpMessage(env, agent, msg, headers) {
   if (!msg || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
@@ -288,7 +310,7 @@ export async function handleMcpMessage(env, agent, msg, headers) {
     if (method === "server/discover") {
       return done({
         supportedVersions: SUPPORTED_VERSIONS,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: await eventCapabilities(env, agent),
         instructions: INSTRUCTIONS,
         ttlMs: TOOLS_TTL_MS,
         cacheScope: "private",
@@ -302,6 +324,10 @@ export async function handleMcpMessage(env, agent, msg, headers) {
       if (out.error) return { status: 200, body: rpcError(id, ...out.error) };
       return done(out.result);
     }
+    if (EVENTS_METHODS.includes(method)) {
+      const out = await callEvents(env, agent, method, params);
+      return out.error ? { status: 200, body: rpcError(id, ...out.error) } : done(out.result);
+    }
     return { status: 404, body: rpcError(id, -32601, `Method not found: ${method}`) };
   }
 
@@ -314,7 +340,7 @@ export async function handleMcpMessage(env, agent, msg, headers) {
       status: 200,
       body: rpcResult(id, {
         protocolVersion,
-        capabilities: { tools: { listChanged: false } },
+        capabilities: await eventCapabilities(env, agent),
         serverInfo: SERVER_INFO,
         instructions: INSTRUCTIONS,
       }),
@@ -326,6 +352,10 @@ export async function handleMcpMessage(env, agent, msg, headers) {
     const out = await callTool(env, agent, params);
     if (out.error) return { status: 200, body: rpcError(id, ...out.error) };
     return { status: 200, body: rpcResult(id, out.result) };
+  }
+  if (EVENTS_METHODS.includes(method)) {
+    const out = await callEvents(env, agent, method, params);
+    return { status: 200, body: out.error ? rpcError(id, ...out.error) : rpcResult(id, out.result) };
   }
   return { status: 200, body: rpcError(id, -32601, `Method not found: ${method}`) };
 }
