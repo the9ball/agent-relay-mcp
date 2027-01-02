@@ -7,6 +7,10 @@
 // 送信者は Worker が認証したエージェント名で決まり、ツールの引数では変えられない。
 // 本文は送り手が書いたデータで、中継は中身を解釈しない。
 
+import { EVENT_NAME, EVENT_DEFINITION, EVENT_LIMITS, eventConfig, sameTarget, subscriptionParams, postEvent } from "./events.js";
+
+const eventError = (code, message, reason) => ({ error: { code, message, ...(reason ? { data: { reason } } : {}) } });
+
 export const LIMITS = {
   maxBodyBytes: 16 * 1024,
   leaseMs: 15 * 60 * 1000,
@@ -202,6 +206,19 @@ export class RelayDO {
       last_session_id TEXT,
       last_activity_at INTEGER NOT NULL DEFAULT 0
     )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS event_config (id INTEGER PRIMARY KEY CHECK(id = 1), fingerprint TEXT, blocked INTEGER NOT NULL)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS event_subscriptions (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, url TEXT NOT NULL, secret TEXT NOT NULL, prior_secret TEXT, rotation_until INTEGER,
+      generation TEXT NOT NULL, expires INTEGER NOT NULL, verified_until INTEGER NOT NULL)`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS event_sub_expires ON event_subscriptions(expires)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS event_pending (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, reservation TEXT NOT NULL, deadline INTEGER NOT NULL)`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS event_pending_deadline ON event_pending(deadline)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS event_outbox (
+      subscription_id TEXT NOT NULL, message_id TEXT NOT NULL, event_id TEXT NOT NULL, occurred INTEGER NOT NULL,
+      due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, reservation TEXT, PRIMARY KEY(subscription_id,message_id))`);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS event_outbox_due ON event_outbox(due)");
+    this.sql.exec("CREATE INDEX IF NOT EXISTS event_outbox_message ON event_outbox(occurred)");
   }
 
   now() {
@@ -260,6 +277,7 @@ export class RelayDO {
       m.id, m.created_at, m.sender, m.recipient, m.kind, m.root_id, m.parent_id ?? null, m.hop, m.body,
       m.idempotency_key, m.digest, m.created_at + LIMITS.pendingTtlMs,
     );
+    this.enqueueEvent(m);
   }
 
   view(m, { withBody = true } = {}) {
@@ -338,7 +356,7 @@ export class RelayDO {
     }
 
     const id = newMessageId();
-    this.insertMessage({ id, created_at: now, sender: agent, recipient: to, kind, root_id: id, hop: 1, body, idempotency_key: key, digest });
+    this.ctx.storage.transactionSync(() => this.insertMessage({ id, created_at: now, sender: agent, recipient: to, kind, root_id: id, hop: 1, body, idempotency_key: key, digest }));
     if (WAKE_KINDS.includes(kind)) this.wantWake(to, now);
     return { ...this.receiptOf(this.getMessage(id)), duplicate: false };
   }
@@ -466,6 +484,204 @@ export class RelayDO {
     if (state === "expired") throw new RelayError("lease_expired", "lease has expired; claim again");
   }
 
+  // ---- MCP Events ----
+  // Every table is globally bounded; expiry and due-time indexes avoid scanning the mailbox.
+  clearEventSubscription(id) {
+    this.sql.exec("DELETE FROM event_pending WHERE id = ?", id);
+    this.sql.exec("DELETE FROM event_outbox WHERE subscription_id = ?", id);
+    this.sql.exec("DELETE FROM event_subscriptions WHERE id = ?", id);
+  }
+
+  stopEvents(fingerprint, blocked) {
+    this.ctx.storage.transactionSync(() => {
+      for (const table of ["event_pending", "event_outbox", "event_subscriptions"]) this.sql.exec("DELETE FROM " + table);
+      this.sql.exec("INSERT OR REPLACE INTO event_config VALUES (1, ?, ?)", fingerprint, blocked ? 1 : 0);
+    });
+    this.eventContext = null;
+  }
+
+  async syncEvents() {
+    const config = eventConfig(this.env);
+    const fingerprint = config && await sha256Hex(JSON.stringify([config.origin, config.key]));
+    if (config && !sameTarget(this.env, config.origin, config.key)) return this.syncEvents();
+    const state = this.sql.exec("SELECT * FROM event_config WHERE id = 1").toArray()[0];
+    if (!config) {
+      if (this.env.EVENTS_ENABLED !== "1") {
+        if (state?.fingerprint || state?.blocked) this.stopEvents(null, false);
+      } else if (state?.fingerprint && !state.blocked) {
+        this.stopEvents(state.fingerprint, true);
+      }
+      return this.eventContext = null;
+    }
+    if (state?.fingerprint && state.fingerprint !== fingerprint) {
+      this.stopEvents(fingerprint, true);
+      return null;
+    }
+    if (state?.blocked) return this.eventContext = null;
+    if (!state?.fingerprint) this.sql.exec("INSERT OR REPLACE INTO event_config VALUES (1, ?, 0)", fingerprint);
+    this.pruneEvents(this.now());
+    return this.eventContext = { ...config, fingerprint };
+  }
+
+  pruneEvents(now) {
+    for (const { id } of this.sql.exec("SELECT id FROM event_subscriptions WHERE expires <= ? LIMIT ?", now, EVENT_LIMITS.subscriptions).toArray()) {
+      this.clearEventSubscription(id);
+    }
+    this.sql.exec("DELETE FROM event_pending WHERE deadline <= ?", now);
+    this.sql.exec("UPDATE event_subscriptions SET prior_secret = NULL WHERE rotation_until <= ? AND prior_secret IS NOT NULL", now);
+    this.sql.exec("DELETE FROM event_outbox WHERE occurred <= ?", now - EVENT_LIMITS.ttl);
+  }
+
+  allowedEvent(config, url) {
+    return !!config && this.eventContext?.fingerprint === config.fingerprint && sameTarget(this.env, url, config.key);
+  }
+
+  async eventsRpc(agent, method, params) {
+    if (agent !== "dot") return eventError(-32601, "Method not found");
+    const config = await this.syncEvents();
+    const now = this.now();
+    try {
+      this.checkRate(agent, now);
+    } catch (error) {
+      if (error instanceof RelayError) return eventError(-32000, "Too many requests");
+      throw error;
+    }
+    this.event({ at: now, agent, action: "tool:events_rpc", ok: true });
+    const fail = (reason) => eventError(-32015, "CallbackEndpointError", reason);
+    const subscribe = method === "events/subscribe";
+    if (method === "events/list") return config ? { result: { events: [EVENT_DEFINITION] } } : eventError(-32601, "Events disabled");
+    if (!subscribe && method !== "events/unsubscribe") return eventError(-32601, "Method not found");
+    const input = subscriptionParams(params, subscribe);
+    if (!input) return eventError(-32602, "Invalid subscription parameters");
+    if (subscribe && !this.allowedEvent(config, input.url)) return fail("destination_rejected");
+    const id = "sub_" + await sha256Hex(JSON.stringify([agent, input.url, EVENT_NAME, {}]));
+    if (!subscribe) {
+      this.ctx.storage.transactionSync(() => this.clearEventSubscription(id));
+      return { result: {} };
+    }
+    if (!this.allowedEvent(config, input.url)) return fail("destination_rejected");
+    this.pruneEvents(this.now());
+    const old = this.sql.exec("SELECT * FROM event_subscriptions WHERE id = ? AND owner = ?", id, agent).toArray()[0];
+    const pending = this.sql.exec("SELECT 1 FROM event_pending WHERE id = ?", id).toArray()[0];
+    const count = (table) => this.sql.exec("SELECT COUNT(*) AS n FROM " + table).toArray()[0].n;
+    if (pending || count("event_pending") >= EVENT_LIMITS.subscriptions ||
+        (!old && count("event_subscriptions") + count("event_pending") >= EVENT_LIMITS.subscriptions)) return fail("busy");
+    const reservation = crypto.randomUUID();
+    const deadline = this.now() + EVENT_LIMITS.timeout + 5000;
+    this.sql.exec("INSERT INTO event_pending VALUES (?, ?, ?, ?)", id, agent, reservation, deadline);
+    this.schedule(deadline);
+    await this.flushAlarm();
+    const allowed = () => this.allowedEvent(config, input.url) && this.sql.exec(
+      "SELECT 1 FROM event_pending WHERE id = ? AND owner = ? AND reservation = ? AND deadline > ?", id, agent, reservation, this.now()).toArray().length > 0 &&
+      (!old || this.sql.exec("SELECT 1 FROM event_subscriptions WHERE id = ? AND generation = ? AND expires > ?", id, old.generation, this.now()).toArray().length > 0);
+    const cached = old && old.secret === input.secret && old.verified_until > this.now();
+    let result = "accepted";
+    if (!cached) {
+      const challenge = crypto.randomUUID();
+      result = await postEvent({ ...input, id, eventId: "verification_" + reservation, body: JSON.stringify({ type: "verification", challenge }),
+        now, challenge, allowed, fetchImpl: this.fetchImpl ?? fetch });
+    }
+    if (result === "unsafe_destination" && this.allowedEvent(config, input.url)) {
+      this.stopEvents(config.fingerprint, true);
+      this.event({ at: this.now(), agent, action: "event_verify", ok: false, code: result });
+      return fail(result);
+    }
+    if (!allowed()) {
+      this.sql.exec("DELETE FROM event_pending WHERE id = ? AND reservation = ?", id, reservation);
+      return fail("stale");
+    }
+    if (result !== "accepted") {
+      this.sql.exec("DELETE FROM event_pending WHERE id = ? AND reservation = ?", id, reservation);
+      this.event({ at: this.now(), agent, action: "event_verify", ok: false, code: result });
+      return fail(result);
+    }
+    const expires = this.now() + input.ttl;
+    const rotated = old && old.secret !== input.secret;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("INSERT OR REPLACE INTO event_subscriptions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, agent, input.url, input.secret, rotated ? old.secret : old?.prior_secret ?? null,
+        rotated ? this.now() + EVENT_LIMITS.rotation : old?.rotation_until ?? null,
+        reservation, expires, cached ? old.verified_until : this.now() + EVENT_LIMITS.verify);
+      this.sql.exec("DELETE FROM event_pending WHERE id = ? AND reservation = ?", id, reservation);
+    });
+    this.event({ at: this.now(), agent, action: "event_verify", ok: true, code: cached ? "cached" : "verified" });
+    this.schedule(expires);
+    await this.flushAlarm();
+    return { result: { id, refreshBefore: iso(expires), cursor: null, truncated: false } };
+  }
+
+  enqueueEvent(message) {
+    if (message.recipient !== "dot" || !WAKE_KINDS.includes(message.kind) || !this.eventContext) return;
+    const subscriptions = this.sql.exec("SELECT * FROM event_subscriptions WHERE owner = 'dot' AND expires > ? LIMIT ?",
+      message.created_at, EVENT_LIMITS.subscriptions).toArray();
+    for (const sub of subscriptions) {
+      if (!this.allowedEvent(this.eventContext, sub.url)) continue;
+      if (this.sql.exec("SELECT COUNT(*) AS n FROM event_outbox").toArray()[0].n >= EVENT_LIMITS.queue) {
+        this.event({ at: message.created_at, agent: "dot", action: "event_enqueue", ok: false, code: "queue_full" });
+        continue;
+      }
+      this.sql.exec("INSERT INTO event_outbox(subscription_id,message_id,event_id,occurred,due) VALUES (?,?,?,?,?)",
+        sub.id, message.id, "evt_" + crypto.randomUUID(), message.created_at, message.created_at);
+      this.schedule(message.created_at);
+    }
+  }
+
+  eventDue() {
+    if (!this.eventContext) return null;
+    const outbox = this.sql.exec("SELECT due FROM event_outbox ORDER BY due LIMIT 1").toArray()[0]?.due;
+    const expiry = this.sql.exec("SELECT expires FROM event_subscriptions ORDER BY expires LIMIT 1").toArray()[0]?.expires;
+    const pending = this.sql.exec("SELECT deadline FROM event_pending ORDER BY deadline LIMIT 1").toArray()[0]?.deadline;
+    const rotation = this.sql.exec("SELECT MIN(rotation_until) AS due FROM event_subscriptions WHERE prior_secret IS NOT NULL").toArray()[0]?.due;
+    return Math.min(outbox ?? Infinity, expiry ?? Infinity, pending ?? Infinity, rotation ?? Infinity);
+  }
+
+  async deliverEvents(fetchImpl) {
+    const config = await this.syncEvents();
+    if (!config) return;
+    for (let i = 0; i < EVENT_LIMITS.batch; i++) {
+      const now = this.now();
+      const row = this.sql.exec("SELECT * FROM event_outbox WHERE due <= ? ORDER BY due LIMIT 1", now).toArray()[0];
+      if (!row) break;
+      const sub = this.sql.exec("SELECT * FROM event_subscriptions WHERE id = ? AND owner = 'dot' AND expires > ?", row.subscription_id, now).toArray()[0];
+      const message = this.getMessage(row.message_id);
+      const drop = () => this.sql.exec("DELETE FROM event_outbox WHERE subscription_id = ? AND message_id = ?", row.subscription_id, row.message_id);
+      if (!sub || !message || message.recipient !== "dot" || !WAKE_KINDS.includes(message.kind) ||
+          message.expires_at <= now || row.attempts >= EVENT_LIMITS.attempts || !this.allowedEvent(config, sub.url)) {
+        drop();
+        continue;
+      }
+      const reservation = crypto.randomUUID();
+      const deadline = now + EVENT_LIMITS.timeout + 5000;
+      this.sql.exec("UPDATE event_outbox SET attempts = attempts + 1, reservation = ?, due = ? WHERE subscription_id = ? AND message_id = ?",
+        reservation, deadline, sub.id, row.message_id);
+      this.schedule(deadline);
+      const allowed = () => this.allowedEvent(config, sub.url) && this.sql.exec(
+        `SELECT 1 FROM event_outbox o JOIN event_subscriptions s ON s.id=o.subscription_id JOIN messages m ON m.id=o.message_id
+          WHERE o.subscription_id=? AND o.message_id=? AND o.reservation=? AND o.due>? AND s.generation=? AND s.owner='dot'
+          AND s.expires>? AND m.recipient='dot' AND m.kind IN ('request','result') AND m.expires_at>?`,
+        sub.id, row.message_id, reservation, this.now(), sub.generation, this.now(), this.now()).toArray().length > 0;
+      const timestamp = iso(row.occurred);
+      const body = JSON.stringify({ eventId: row.event_id, name: EVENT_NAME, timestamp,
+        data: { message_id: message.id, from: message.sender, kind: message.kind, created_at: iso(message.created_at) }, cursor: null });
+      const result = await postEvent({ ...sub, oldSecret: sub.rotation_until > now ? sub.prior_secret : null,
+        eventId: row.event_id, body, now, fetchImpl, allowed });
+      if (result === "unsafe_destination" && this.allowedEvent(config, sub.url)) {
+        this.stopEvents(config.fingerprint, true);
+        this.event({ at: this.now(), agent: "dot", action: "event_delivery", ok: false, code: result });
+        break;
+      }
+      if (!allowed()) continue;
+      if (result === "gone") this.ctx.storage.transactionSync(() => this.clearEventSubscription(sub.id));
+      else if (["retry", "timeout", "network_error"].includes(result) && row.attempts + 1 < EVENT_LIMITS.attempts) {
+        const due = this.now() + 60000 * 2 ** row.attempts;
+        this.sql.exec("UPDATE event_outbox SET due=?, reservation=NULL WHERE subscription_id=? AND message_id=? AND reservation=?",
+          due, sub.id, row.message_id, reservation);
+      } else drop();
+      this.event({ at: this.now(), agent: "dot", action: "event_delivery", ok: result === "accepted", code: result });
+    }
+    this.schedule(this.eventDue() ?? Infinity);
+  }
+
   // ---- 起こす (/fire) ----
 
   // RELAY_DISABLED (中継全体) と WAKE_DISABLED (起こし方だけ) のどちらでも /fire を送らない。
@@ -502,7 +718,7 @@ export class RelayDO {
   async flushAlarm({ inAlarm = false } = {}) {
     if (!inAlarm && this._alarmRunning) return;
     const now = this.now();
-    const at = this._pendingAlarm;
+    const at = Math.min(this._pendingAlarm ?? Infinity, this.eventDue() ?? Infinity);
     this._pendingAlarm = undefined;
     if (typeof this.ctx.storage.setAlarm !== "function") return;
     const current = await this.ctx.storage.getAlarm();
@@ -728,6 +944,7 @@ export class RelayDO {
     this._alarmRunning = true;
     try {
       this.prune(now);
+      await this.syncEvents();
       if (!this.wakesStopped()) {
         for (const agent of configuredAgents(this.env)) {
           const cfg = wakeConfig(this.env, agent);
@@ -741,6 +958,7 @@ export class RelayDO {
           if (st.inflight_deadline !== null) this.schedule(st.inflight_deadline);
         }
       }
+      await this.deliverEvents(fetchImpl);
     } finally {
       this._alarmRunning = false;
     }
@@ -793,7 +1011,13 @@ export class RelayDO {
         pending: this.pendingFor(agent, now),
       };
     });
-    return { generated_at: iso(now), note: UNTRUSTED_NOTE, wake, messages, events };
+    const event_delivery = {
+      enabled: Boolean(this.eventContext), host: this.eventContext ? new URL(this.eventContext.origin).hostname : null,
+      subscriptions: this.sql.exec("SELECT COUNT(*) AS n FROM event_subscriptions").toArray()[0].n,
+      pending: this.sql.exec("SELECT COUNT(*) AS n FROM event_pending").toArray()[0].n,
+      queued: this.sql.exec("SELECT COUNT(*) AS n FROM event_outbox").toArray()[0].n,
+    };
+    return { generated_at: iso(now), note: UNTRUSTED_NOTE, wake, messages, events, event_delivery };
   }
 
   // ---- Worker からの内部呼び出し ----
@@ -880,7 +1104,10 @@ export class RelayDO {
     } catch {
       return Response.json({ error: { code: "bad_request", message: "invalid JSON" } }, { status: 400 });
     }
+    await this.syncEvents();
     const now = this.now();
+    if (msg.op === "events_status") return Response.json({ result: { enabled: msg.agent === "dot" && Boolean(this.eventContext) } });
+    if (msg.op === "events_rpc") return Response.json(await this.eventsRpc(msg.agent, msg.method, msg.params));
     if (msg.op === "tool") return Response.json(await this.run(msg.tool, msg.agent, msg.args || {}));
     if (msg.op === "reject") {
       // Worker が断った要求の記録 (正しいキーを持つ相手のものだけ)。上限を超えたら記録しない。

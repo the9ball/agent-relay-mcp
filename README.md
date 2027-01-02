@@ -142,3 +142,51 @@ npm test
 ```
 
 CI は構文チェック、テスト、gitleaks による秘密情報の検査に加えて、`wrangler dev`（版を固定し、リポジトリの外に入れる）で `workers/relay` を workerd で起動し、`/healthz` が答えることを確かめる。Workers は、エントリーポイント（`src/index.js`）が関数、クラス、ハンドラー以外を export すると起動しないので、定数やほかの関数は `src/mcp.js` と `src/relay.js` に置く。
+
+## Dot 向け MCP Events（限定 origin PoC、既定では停止）
+
+[Issue #7](https://github.com/the9ball/agent-relay-mcp/issues/7) の固定計画 r2。
+OpenAI の [MCP Events draft](https://developers.openai.com/plugins/build/mcp-events) に沿った限定実装で、
+任意の callback URL を安全に受け付ける一般用途の公式 draft 完全準拠ではない。
+Cloudflare 本番 global fetch の接続時非公開宛先遮断に依存しており、
+解決された全 IP の検査・検証済み IP への接続固定と元ホスト名の TLS 検証をコードでは証明できない。
+事前の DNS 照会やローカル fake の成功はこの保証にならない。一般任意宛先の transport は保留中。
+
+- 初期状態では無効。本番・Preview の設定、DO migration、Claude の `/fire`、Muse の polling は変更しない。
+- Dot principal のみ `initialize` / `server/discover` に events を広告する。
+  `events/list` は `message.created` 一件、webhook、引数なし。
+  `events/subscribe` では所有者が確認した専用 origin と完全一致する HTTPS/443 の URL と署名鍵を要求する。
+  IP literal、userinfo、fragment、曖昧なホスト構文、ほかの origin、redirect は拒否する。
+  URL の path/query は callback のために使うだけで、全文も署名鍵も記録・書き出しには載せない。
+- 新規 request/result の保存と通知 outbox は同じ transaction。本文、info、資格情報は配送しない。
+  2xx は通知受理であり、claim/ack、依頼承認、実行の許可ではない。
+  履歴再生はなく、`cursor:null` / `truncated:false`。通知欠落は `list_inbox` で回復する。
+- 購読寿命は既定・最大24時間、最小5分未満は拒否、null も有限の24時間。
+  同じ購読（principal、URL、name、arguments）の ID は一定で、署名付き challenge の成功を5分間だけ再利用する。
+  秘密の変更には新しい challenge が必要で、成功後の60秒間は旧新鍵で署名する。
+  旧鍵をすぐ失効させたい場合は unsubscribe して再購読する（失敗した refresh は以前の購読を延長しない）。
+- 購読は8件、検証予約も8件まで、outbox は256件まで。満杯でもメッセージの保存を優先する。
+  一回の alarm で最大4件の配送、最大5回の試行。429/5xx/timeout は指数 retry、410 は購読を失効、
+  413・その他4xx・redirect は配送終了、530 は安全上の警告として Events 全体を停止する。
+  eventId と発生時刻は retry でも固定。期限切れ購読・予約・24時間を超えた outbox は削除する。
+  `/export` には有効状態、host、購読・検証・配送待ち件数、および固定分類の結果だけを追加する。
+
+### Live activation gate（この実装と Draft PR の範囲外）
+
+有効化前に、所有者が Dot の利用適格性、専用 callback origin の所有・管理者、用途、確認時点、
+公開 DNS/TLS の確認結果、個別認可を独立に確認し、URL 全文や資格情報を含まない管理用記録に残す。
+試験専用 origin、分離した Worker/DO、合成鍵、実施時間、終了後の削除を別途承認してから、
+Cloudflare 本番ランタイムの接続時拒否を確認する（所有者管理の合成 DNS が非公開テスト IP を返す負対照、
+許可専用 origin の正対照、redirect 先へ到達しないことを challenge と配送の双方で検証）。
+既存内部サービスや秘密は試験対象にしない。非公開宛先への成功・不明な結果は停止し、有効化しない。
+結果は status・固定分類・件数だけを記録する。今回の fake は実測ではなく、一般用途の IP 固定も実証しない。
+
+認可と確認がすべて揃った後だけ、専用 origin（HTTPS/443、path は / のみ）を
+`EVENTS_CALLBACK_ORIGIN` に設定し、`EVENTS_ENABLED=1` を与える。Preview には両方を与えない。
+所有/管理、DNS/TLS、権限・接続キー、IP 保護の前提が変わるか不明になったら、すぐ Events を止める。
+`EVENTS_ENABLED=0` にして認可された管理書き出し等で停止を確認し、旧購読・検証・outbox を失効させる。
+`RELAY_DISABLED` / `WAKE_DISABLED` は challenge を含む外向き処理も止め、WAKE_DISABLED 中の解除は可能。
+**Events 有効時には、一時的にこれらを 1 にするだけでも、停止を処理した時点で既存購読・検証予約・配送待ちが削除され、停止状態がラッチされる。**
+変数を元に戻すだけでは Events は再開しない。上記の `EVENTS_ENABLED=0` と管理書き出し等で停止を確認し、ラッチを解除してから再有効化・再購読する（旧購読・配送待ちは復活しない）。
+再開は設定値の再確認と所有者再承認、負対照の確認、明示的停止の確認、新しい challenge を経てから。
+設定を変更する場合、無効状態を実際に処理させずに off/on を連続変更しない。
